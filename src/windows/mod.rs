@@ -7,6 +7,7 @@ mod flyout;
 mod gpu;
 mod i18n;
 mod icons;
+mod legacy_identity;
 mod memory;
 mod messages;
 mod notify_icon;
@@ -38,8 +39,8 @@ use windows_sys::Win32::{
         LibraryLoader::GetModuleHandleW,
         SystemInformation::GetSystemDirectoryW,
         Threading::{
-            CreateMutexW, CreateProcessW, ReleaseMutex, PROCESS_INFORMATION, STARTF_USESHOWWINDOW,
-            STARTUPINFOW,
+            CreateMutexW, CreateProcessW, OpenMutexW, ReleaseMutex, PROCESS_INFORMATION,
+            STARTF_USESHOWWINDOW, STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE,
         },
     },
     UI::WindowsAndMessaging::{
@@ -83,8 +84,8 @@ use self::{
     usage_status::UsageStatusWriter,
 };
 
-const WINDOW_CLASS_NAME: &str = "SystemExe.RunDog.MessageWindow";
-const MUTEX_NAME: &str = "Local\\SystemExe.RunDog";
+const WINDOW_CLASS_NAME: &str = "RunDog.MessageWindow";
+const MUTEX_NAME: &str = "Local\\RunDog.SingleInstance";
 
 fn usage_timer_interval(tick: UsageTick, catch_up: bool) -> u32 {
     match (tick, catch_up) {
@@ -99,11 +100,13 @@ const TIMER_ANIMATION: usize = 2;
 
 /// Creates the hidden message window and runs the single-threaded tray loop.
 pub fn run() -> Result<(), String> {
-    let Some(_single_instance) = SingleInstance::acquire()? else {
+    let Some(_single_instance) = SingleInstance::acquire(MUTEX_NAME, legacy_identity::MUTEX_NAME)?
+    else {
         return Ok(());
     };
 
     let session = run_history::RunSession::start_production();
+    session.record_settings_key_migration(legacy_identity::retire());
     let result = run_single_instance(&session);
     match &result {
         Ok(()) => session.finish_clean(),
@@ -652,8 +655,10 @@ unsafe fn context_from_window<'a>(hwnd: HWND) -> Option<&'a mut WindowContext> {
 struct SingleInstance(HANDLE);
 
 impl SingleInstance {
-    fn acquire() -> Result<Option<Self>, String> {
-        let name = wide(MUTEX_NAME);
+    /// Owns `name`, or returns `None` when another RunDog already runs: one
+    /// that owns `name`, or an older version that owns `legacy_name`.
+    fn acquire(name: &str, legacy_name: &str) -> Result<Option<Self>, String> {
+        let name = wide(name);
         let handle = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
         if handle.is_null() {
             return Err(last_error("CreateMutexW"));
@@ -662,8 +667,22 @@ impl SingleInstance {
             let _ = unsafe { CloseHandle(handle) };
             return Ok(None);
         }
-        Ok(Some(Self(handle)))
+        let owned = Self(handle);
+        if mutex_exists(legacy_name) {
+            return Ok(None);
+        }
+        Ok(Some(owned))
     }
+}
+
+fn mutex_exists(name: &str) -> bool {
+    let name = wide(name);
+    let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    let _ = unsafe { CloseHandle(handle) };
+    true
 }
 
 impl Drop for SingleInstance {
@@ -687,9 +706,71 @@ fn last_error(operation: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_process_command_line, usage_timer_interval, UsageTick, HOVER_TIMER_ID,
-        PROMOTE_TIMER_ID, TIMER_ANIMATION, TIMER_CPU, UPDATE_TIMER_ID, USAGE_TIMER_ID,
+        create_process_command_line, usage_timer_interval, wide, SingleInstance, UsageTick,
+        HOVER_TIMER_ID, PROMOTE_TIMER_ID, TIMER_ANIMATION, TIMER_CPU, UPDATE_TIMER_ID,
+        USAGE_TIMER_ID,
     };
+
+    fn unique_mutex_name(label: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        format!("Local\\RunDogTest.{label}.{}.{nanos}", std::process::id())
+    }
+
+    /// Holds a named mutex the way another process would.
+    struct HeldMutex(windows_sys::Win32::Foundation::HANDLE);
+
+    impl HeldMutex {
+        fn new(name: &str) -> Self {
+            let name = wide(name);
+            let handle = unsafe {
+                windows_sys::Win32::System::Threading::CreateMutexW(
+                    std::ptr::null(),
+                    0,
+                    name.as_ptr(),
+                )
+            };
+            assert!(!handle.is_null(), "test mutex");
+            Self(handle)
+        }
+    }
+
+    impl Drop for HeldMutex {
+        fn drop(&mut self) {
+            let _ = unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+
+    #[test]
+    fn component_single_instance_yields_to_a_running_current_or_older_version() {
+        let current = unique_mutex_name("current");
+        let legacy = unique_mutex_name("legacy");
+
+        let first = SingleInstance::acquire(&current, &legacy)
+            .expect("create")
+            .expect("nothing else runs");
+        assert!(
+            SingleInstance::acquire(&current, &legacy)
+                .expect("create")
+                .is_none(),
+            "a second current instance must yield"
+        );
+        drop(first);
+
+        let older = HeldMutex::new(&legacy);
+        assert!(
+            SingleInstance::acquire(&current, &legacy)
+                .expect("create")
+                .is_none(),
+            "a running older version must keep the tray"
+        );
+        drop(older);
+
+        let alone = SingleInstance::acquire(&current, &legacy).expect("create");
+        assert!(alone.is_some(), "free again once the older version exits");
+    }
 
     #[test]
     fn component_message_window_timer_ids_are_unique() {

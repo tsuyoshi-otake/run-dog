@@ -50,6 +50,7 @@ Filename: "{app}\{#AppExeName}"; Flags: nowait
 ; RunDog-owned cache only. Do not name Claude or Codex homes here.
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\RunDog"
+; Data root of RunDog 1.1.56 and earlier, under the former publisher folder.
 Type: filesandordirs; Name: "{localappdata}\SystemExe\RunDog"
 
 [Code]
@@ -58,6 +59,18 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'RunDog');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\RunDog');
+    { Left only when a start was interrupted mid-migration. }
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\RunDog.migrating');
+    { Settings key of RunDog 1.1.56 and earlier. Its parent is shared with
+      other products, so it goes only when nothing else is left in it. }
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\SystemExe\RunDog');
+    RegDeleteKeyIfEmpty(HKCU, 'Software\SystemExe');
+  end;
+  if CurUninstallStep = usPostUninstall then
+  begin
+    { [UninstallDelete] has removed the legacy data root by now. RemoveDir
+      deletes the former publisher folder only when it is empty. }
+    RemoveDir(ExpandConstant('{localappdata}\SystemExe'));
   end;
 end;

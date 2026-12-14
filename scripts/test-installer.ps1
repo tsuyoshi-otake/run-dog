@@ -57,8 +57,17 @@ function Get-UninstallEntries {
     } finally { $key.Dispose() }
 }
 
+function Test-RegistryKey([string]$Name) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($Name)
+    if ($null -eq $key) { return $false }
+    $key.Dispose()
+    return $true
+}
+
 function Assert-RegistryAbsent {
-    foreach ($name in @('Software\SystemExe\RunDog')) {
+    # Current settings, an interrupted migration's staging copy, and the
+    # settings key of RunDog 1.1.56 and earlier.
+    foreach ($name in @('Software\RunDog', 'Software\RunDog.migrating', $script:legacySettingsKey)) {
         $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($name)
         if ($null -ne $key) {
             $key.Dispose()
@@ -82,21 +91,77 @@ function Assert-CleanState {
         if (Test-Path -LiteralPath $path) { throw "Existing RunDog path: $path" }
     }
     Assert-RegistryAbsent
+    Assert-LegacyParentsAbsent 'The hosted profile'
     if (@(Get-UninstallEntries).Count -ne 0) { throw 'Existing RunDog uninstall entry.' }
     if (@(Get-RunDogProcesses).Count -ne 0) { throw 'An existing RunDog process is running.' }
 }
 
+function Assert-LegacyParentsAbsent([string]$Who) {
+    # Without another product, nothing may keep the legacy parents alive.
+    if (Test-RegistryKey $script:legacyParentKey) {
+        throw "$Who has the legacy registry parent HKCU\$($script:legacyParentKey)."
+    }
+    if (Test-Path -LiteralPath $script:legacyParent) {
+        throw "$Who has the legacy folder $($script:legacyParent)."
+    }
+}
+
 function Seed-DisabledAutoUpdate {
+    # Seeds the settings key of RunDog 1.1.56 and earlier, as an upgrading user
+    # has it: the baseline reads it, the current version must migrate it.
     # src/core/settings.rs SettingsRecord::encode v4, using default settings.
     # A malformed record would fall back to auto_update=1, so verify the value.
     $record = "rundog-settings-4`ngeneration=0`noperation_id=0`ntheme=system`nfps=40`nstartup=0`ndisplay=dog`nauto_update=0`n"
-    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\SystemExe\RunDog')
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($script:legacySettingsKey)
     try {
         $key.SetValue('SettingsRecord', $record, [Microsoft.Win32.RegistryValueKind]::String)
         if ($key.GetValue('SettingsRecord') -cne $record) {
             throw 'The auto-update settings record did not persist.'
         }
     } finally { $key.Dispose() }
+}
+
+function Wait-ForSettingsMigration([string]$Label, [bool]$LegacyParentShared) {
+    # The resident moves the seeded legacy key right after taking the
+    # single-instance mutex. auto_update=0 must survive the move, or the
+    # resident would start updating itself during the lifecycle run.
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    do {
+        $record = $null
+        $current = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\RunDog')
+        if ($null -ne $current) {
+            try { $record = [string]$current.GetValue('SettingsRecord') } finally { $current.Dispose() }
+        }
+        $legacyPresent = Test-RegistryKey $script:legacySettingsKey
+        if ($record -and -not $legacyPresent) { break }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (-not $record -or $legacyPresent) {
+        throw "${Label}: legacy settings were not migrated within 20 seconds (current_record=$([bool]$record) legacy_present=$legacyPresent)."
+    }
+    if ($record -notmatch '(?m)^auto_update=0$') {
+        throw "${Label}: the migrated settings record lost auto_update=0."
+    }
+    if (Test-RegistryKey 'Software\RunDog.migrating') {
+        throw "${Label}: the migration left its staging key behind."
+    }
+    $parentPresent = Test-RegistryKey $script:legacyParentKey
+    if ($parentPresent -ne $LegacyParentShared) {
+        throw "${Label}: legacy registry parent present=$parentPresent, expected $LegacyParentShared."
+    }
+    Add-Evidence 'settings-migration' "$Label current key holds the seeded settings; legacy key removed; shared_parent_kept=$parentPresent"
+}
+
+function Add-OtherProductState {
+    # Another product of the former publisher shares both legacy parents.
+    [void][IO.Directory]::CreateDirectory($script:otherProduct)
+    $sentinel = Join-Path $script:otherProduct 'preserve-me.txt'
+    [IO.File]::WriteAllText($sentinel, 'preserve-me')
+    $script:preservedSentinels += $sentinel
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($script:otherProductKey)
+    try { $key.SetValue('Probe', 'preserve-me') } finally { $key.Dispose() }
+    $script:otherProductCreated = $true
+    Add-Evidence 'other-product' 'Created another product under both legacy parents.'
 }
 
 function Add-Evidence([string]$Step, [string]$Detail) {
@@ -231,20 +296,22 @@ function Invoke-DuplicateShortcut {
 }
 
 function Add-OwnedState {
-    $usage = Join-Path $script:ownedData 'usage'
-    $legacyUsage = Join-Path $script:legacyData 'usage'
-    $updates = Join-Path $script:legacyData 'updates'
-    foreach ($path in @($usage, $legacyUsage, $updates)) {
+    $paths = @((Join-Path $script:ownedData 'usage'), (Join-Path $script:ownedData 'updates'),
+        (Join-Path $script:legacyData 'usage'), (Join-Path $script:legacyData 'updates'))
+    foreach ($path in $paths) {
         [void][IO.Directory]::CreateDirectory($path)
         [IO.File]::WriteAllText((Join-Path $path 'lifecycle-sentinel.txt'), 'owned-test-state')
     }
-    $settings = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey(
-        'Software\SystemExe\RunDog\LifecycleHarness')
-    try { $settings.SetValue('Probe', 'owned-test-state') } finally { $settings.Dispose() }
+    # Uninstall must remove every settings location RunDog has owned,
+    # including subkeys, whichever of them a user's history left behind.
+    foreach ($name in @('Software\RunDog', 'Software\RunDog.migrating', $script:legacySettingsKey)) {
+        $settings = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$name\LifecycleHarness")
+        try { $settings.SetValue('Probe', 'owned-test-state') } finally { $settings.Dispose() }
+    }
     $run = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey(
         'Software\Microsoft\Windows\CurrentVersion\Run')
     try { $run.SetValue('RunDog', $script:appExe) } finally { $run.Dispose() }
-    Add-Evidence 'owned-state' 'Created disposable usage, legacy usage, update cache, settings and startup fixtures.'
+    Add-Evidence 'owned-state' 'Created disposable usage, update cache (current and legacy), settings (current, staging, legacy) and startup fixtures.'
 }
 
 function Close-ResidentAndCaptureDiagnostics([string]$Label) {
@@ -283,7 +350,7 @@ public static class RunDogInstallerHarnessWindow {
             # means "empty title", not "any title". The app uses its class name
             # as the window title in CreateWindowExW; match both explicitly.
             $candidate = [RunDogInstallerHarnessWindow]::FindWindow(
-                'SystemExe.RunDog.MessageWindow', 'SystemExe.RunDog.MessageWindow')
+                'RunDog.MessageWindow', 'RunDog.MessageWindow')
             if ($candidate -ne [IntPtr]::Zero) {
                 [uint32]$windowProcessId = 0
                 [void][RunDogInstallerHarnessWindow]::GetWindowThreadProcessId($candidate, [ref]$windowProcessId)
@@ -315,6 +382,10 @@ public static class RunDogInstallerHarnessWindow {
         $contents -notmatch "event=clean_exit\s+run=\S+\s+pid=$residentId\b") {
         throw "Graceful exit of PID $residentId has no matching usage_diagnostics and clean_exit records."
     }
+    # The first current-version start of this scenario moved the seeded legacy key.
+    if ($contents -notmatch 'event=settings_key_migration\s+run=\S+\s+pid=\d+\s+outcome=migrated legacy_removed=true\b') {
+        throw "${Label}: termination log has no successful settings_key_migration record."
+    }
     $destination = Join-Path $script:evidenceDir "termination-$Label.log"
     Copy-Item -LiteralPath $terminationLog -Destination $destination
     Add-Evidence 'graceful-exit' "pid=$residentId diagnostics_captured=$destination"
@@ -330,6 +401,8 @@ function Invoke-Uninstall([string]$Label) {
 }
 
 function Assert-Uninstalled {
+    # $script:otherProductCreated says whether another product shares the
+    # legacy parents; without one, uninstall must remove them as empty.
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     while ((Test-Path -LiteralPath $script:appDir) -and [DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 500
@@ -346,7 +419,18 @@ function Assert-Uninstalled {
             throw "Uninstall modified unrelated sentinel: $path"
         }
     }
-    Add-Evidence 'uninstalled' 'RunDog paths, registry, shortcuts, Apps entry and process absent; unrelated sentinels preserved.'
+    if ($script:otherProductCreated) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($script:otherProductKey)
+        if ($null -eq $key) { throw "Uninstall deleted another product's key HKCU\$($script:otherProductKey)." }
+        try {
+            if ([string]$key.GetValue('Probe') -cne 'preserve-me') {
+                throw "Uninstall modified another product's key HKCU\$($script:otherProductKey)."
+            }
+        } finally { $key.Dispose() }
+    } else {
+        Assert-LegacyParentsAbsent 'Uninstall'
+    }
+    Add-Evidence 'uninstalled' "RunDog paths, registry, shortcuts, Apps entry and process absent; unrelated sentinels preserved; other_product=$($script:otherProductCreated)."
 }
 
 function Stop-OnlyOwnedProcesses {
@@ -386,7 +470,14 @@ $local = [Environment]::GetFolderPath('LocalApplicationData')
 $appDir = Join-Path $local 'Programs\RunDog'
 $appExe = Join-Path $appDir 'RunDog.exe'
 $ownedData = Join-Path $local 'RunDog'
-$legacyData = Join-Path $local 'SystemExe\RunDog'
+# Names of RunDog 1.1.56 and earlier; their parents are shared with other products.
+$legacyParent = Join-Path $local 'SystemExe'
+$legacyData = Join-Path $legacyParent 'RunDog'
+$legacyParentKey = 'Software\SystemExe'
+$legacySettingsKey = "$legacyParentKey\RunDog"
+$otherProduct = Join-Path $legacyParent 'OtherProduct'
+$otherProductKey = "$legacyParentKey\OtherProduct"
+$otherProductCreated = $false
 $startShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'RunDog.lnk'
 $desktopShortcut = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'RunDog.lnk'
 Assert-CleanState
@@ -406,20 +497,20 @@ try {
     if (Test-Path -LiteralPath $fakeRoot) { throw "Existing fixture root: $fakeRoot" }
     $env:CLAUDE_CONFIG_DIR = Join-Path $fakeRoot 'claude'
     $env:CODEX_HOME = Join-Path $fakeRoot 'codex'
-    $otherProduct = Join-Path $local 'SystemExe\OtherProduct'
-    if (Test-Path -LiteralPath $otherProduct) { throw "Existing other-product path: $otherProduct" }
-    foreach ($dir in @($env:CLAUDE_CONFIG_DIR, $env:CODEX_HOME, $otherProduct)) {
+    foreach ($dir in @($env:CLAUDE_CONFIG_DIR, $env:CODEX_HOME)) {
         [void][IO.Directory]::CreateDirectory($dir)
         $sentinel = Join-Path $dir 'preserve-me.txt'
         [IO.File]::WriteAllText($sentinel, 'preserve-me')
         $preservedSentinels += $sentinel
     }
-    Add-Evidence 'preflight' 'Clean disposable hosted profile and isolated provider/product sentinels confirmed.'
+    Add-Evidence 'preflight' 'Clean disposable hosted profile and isolated provider sentinels confirmed.'
 
+    # Scenario 1: a user whose only legacy-publisher product is RunDog.
     Seed-DisabledAutoUpdate
     $started = $true
     Invoke-Installer $currentFile 'clean-current' $false
     Assert-Installed $CurrentVersion
+    Wait-ForSettingsMigration 'clean-current' $false
     Invoke-DuplicateShortcut
     Invoke-Installer $currentFile 'resident-reinstall' $false
     Assert-Installed $CurrentVersion
@@ -428,11 +519,14 @@ try {
     Invoke-Uninstall 'current-uninstall'
     Assert-Uninstalled
 
+    # Scenario 2: an upgrade with another product under the legacy parents.
+    Add-OtherProductState
     Seed-DisabledAutoUpdate
     Invoke-Installer $baselineFile 'clean-baseline' $true
     Assert-Installed $BaselineVersion $false
     Invoke-Installer $currentFile 'resident-upgrade' $false
     Assert-Installed $CurrentVersion
+    Wait-ForSettingsMigration 'resident-upgrade' $true
     Add-OwnedState
     Close-ResidentAndCaptureDiagnostics 'upgrade-uninstall'
     Invoke-Uninstall 'upgrade-uninstall'

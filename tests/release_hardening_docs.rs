@@ -12,7 +12,13 @@ fn architecture_is_current_and_not_plan() {
     assert!(ARCH.contains("not the spec"));
     assert!(ARCH.contains("%LOCALAPPDATA%\\RunDog\\usage"));
     assert!(ARCH.contains("%LOCALAPPDATA%\\SystemExe\\RunDog\\usage"));
-    assert!(ARCH.contains("HKCU\\Software\\SystemExe\\RunDog"));
+    assert!(ARCH.contains("| Settings | `HKCU\\Software\\RunDog` |"));
+    assert!(ARCH.contains("| Update cache | `%LOCALAPPDATA%\\RunDog\\updates` |"));
+    assert!(
+        ARCH.contains("HKCU\\Software\\SystemExe\\RunDog")
+            && ARCH.contains("src/windows/legacy_identity.rs"),
+        "the legacy settings migration and its owner must be documented"
+    );
     assert!(!ARCH.contains("sk-"));
     assert!(!ARCH.contains("Bearer "));
 }

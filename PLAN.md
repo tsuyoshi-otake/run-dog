@@ -87,7 +87,7 @@ GPU/メモリを速度源にする機能、CPU/GPU/メモリ/温度/ストレー
 
 ### 必須
 
-- `Local\SystemExe.RunDog` の名前付き Mutex による多重起動防止。
+- `Local\RunDog.SingleInstance` の名前付き Mutex による多重起動防止。
 - 3 フレームの犬アニメーションを通知領域へ表示。
 - CPU 使用率を 0.0〜100.0% に正規化し、ツールチップへ表示。
 - CPU 使用率に応じたアニメーション速度変更。
@@ -182,7 +182,7 @@ Win32 callback -> Event -> App::dispatch -> State + Effect -> Port adapter
 5. 初期上限を 20 fps とし、40 fps はユーザーが明示的に選んだ場合だけ使う。
 6. 速度帯が変わらない限りアニメーション Timer を再設定しない。
 7. Tray の `NIM_MODIFY` は、フレームまたは実際に表示されるツールチップ文字列が変わる場合だけ呼ぶ。
-8. 設定は `HKCU\Software\SystemExe\RunDog` に小さな値として保存し、常駐パーサーを持たない。
+8. 設定は `HKCU\Software\RunDog` に小さな値として保存し、常駐パーサーを持たない。
 9. ログはデバッグビルドのみ。Release で常時 I/O を行わない。
 10. Release は LTO、`codegen-units = 1`、`panic = "abort"`、シンボル除去を使う。CPU 優先で最適化し、見かけ上の Working Set を強制的に trim しない。
 

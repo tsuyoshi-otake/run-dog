@@ -41,6 +41,24 @@ jobs:
       - name: test
         run: cargo test --locked --all-targets
 
+      # The live-hive tests delete their keys and, last, the shared test root.
+      # Runs before anything installs RunDog, so any key or Run value found
+      # here was leaked by cargo test.
+      - name: test leaves no registry state
+        run: |
+          $leftovers = @(@(
+            'HKCU:\Software\RunDogTests',
+            'HKCU:\Software\RunDog',
+            'HKCU:\Software\RunDog.migrating'
+          ) | Where-Object { Test-Path -LiteralPath $_ })
+          $run = Get-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+          if ($run) {
+            $leftovers += @($run.GetValueNames() | Where-Object { $_ -like 'RunDog*' } | ForEach-Object { "Run value $_" })
+          }
+          if ($leftovers.Count -gt 0) {
+            throw "cargo test left registry state behind: $($leftovers -join ', ')"
+          }
+
       - name: release build
         run: cargo build --locked --release
 

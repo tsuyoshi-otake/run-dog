@@ -60,7 +60,7 @@ use crate::{
     },
 };
 
-const CLASS_NAME: &str = "SystemExe.RunDog.HoverFlyout";
+const CLASS_NAME: &str = "RunDog.HoverFlyout";
 const ICON_ID: u32 = 1;
 const MA_NOACTIVATE: LRESULT = 3;
 const CARD_WIDTH: i32 = 320;
