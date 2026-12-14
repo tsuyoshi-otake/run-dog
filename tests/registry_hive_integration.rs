@@ -1,19 +1,24 @@
 //! Live HKCU hive integration tests for the durable settings protocol.
 //!
 //! Each test uses an isolated key under `Software\RunDogTests\...` and
-//! deletes it afterwards. These tests exercise real Registry APIs but never
-//! touch the production settings key or the user's RunDog Run value.
+//! deletes it afterwards; the last test to finish also deletes the shared
+//! root, so a run leaves no key behind. These tests exercise real Registry
+//! APIs but never touch the production settings key or the user's RunDog Run
+//! value.
 
 #![cfg(windows)]
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::{Mutex, PoisonError},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use run_dog::{
     application::{CommitRequest, CommitStatus, DurableStore},
     core::{AppSettings, FpsLimit, PendingJournal, SettingsRecord, ThemePreference},
     windows::registry::{
         key_exists, migrate_settings_key_between, remove_key_if_empty, remove_test_hive,
-        test_hive_path, RegistryStore, SettingsKeyMigration,
+        remove_test_hive_root_if_empty, test_hive_path, RegistryStore, SettingsKeyMigration,
     },
 };
 
@@ -25,6 +30,26 @@ fn unique_suffix(label: &str) -> String {
     format!("{label}-{nanos}-{}", std::process::id())
 }
 
+/// Hives of this process that are still open. A hive is counted before it
+/// writes any key, under the same lock the last close holds while deleting
+/// the shared root, so the root is never deleted under a test that is about
+/// to write below it.
+static OPEN_HIVES: Mutex<usize> = Mutex::new(0);
+
+fn open_hive(suffix: &str) -> String {
+    *OPEN_HIVES.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+    test_hive_path(suffix)
+}
+
+fn close_hive(path: &str) {
+    let mut open = OPEN_HIVES.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = remove_test_hive(path);
+    *open -= 1;
+    if *open == 0 {
+        let _ = remove_test_hive_root_if_empty();
+    }
+}
+
 struct HiveGuard {
     store: RegistryStore,
     path: String,
@@ -33,7 +58,7 @@ struct HiveGuard {
 impl HiveGuard {
     fn new(label: &str) -> Self {
         let suffix = unique_suffix(label);
-        let path = test_hive_path(&suffix);
+        let path = open_hive(&suffix);
         let run_value = format!("RunDogTest-{suffix}");
         let mut store = RegistryStore::for_test(path.clone(), run_value);
         store.gate_mut().set_now(0);
@@ -46,7 +71,7 @@ impl Drop for HiveGuard {
         let _ = self.store.clear_pending();
         let _ = self.store.set_startup(false);
         let _ = self.store.tombstone();
-        let _ = remove_test_hive(&self.path);
+        close_hive(&self.path);
     }
 }
 
@@ -58,7 +83,7 @@ struct TreeGuard {
 impl TreeGuard {
     fn new(label: &str) -> Self {
         Self {
-            base: test_hive_path(&unique_suffix(label)),
+            base: open_hive(&unique_suffix(label)),
         }
     }
 
@@ -69,7 +94,7 @@ impl TreeGuard {
 
 impl Drop for TreeGuard {
     fn drop(&mut self) {
-        let _ = remove_test_hive(&self.base);
+        close_hive(&self.base);
     }
 }
 
@@ -682,4 +707,33 @@ fn live_hive_failed_copy_keeps_the_legacy_tree_and_leaves_no_partial_key() {
     );
     assert_eq!(read_settings(&legacy).settings, kept);
     assert_eq!(read_settings(&unreadable).last_operation_id, 6);
+}
+
+/// CI proves the cleanup above on a clean profile: the step right after
+/// `cargo test`, before anything installs RunDog, fails on any RunDog key or
+/// Run value left behind.
+#[test]
+fn ci_fails_a_test_run_that_leaves_registry_state() {
+    let workflow = include_str!("../.github/workflows/verify.yml");
+    let test = workflow
+        .find("run: cargo test --locked --all-targets")
+        .expect("cargo test step");
+    let guard = workflow
+        .find("name: test leaves no registry state")
+        .expect("registry leftover guard step");
+    let next = workflow.find("name: release build").expect("next step");
+    assert!(
+        test < guard && guard < next,
+        "the guard must run right after cargo test"
+    );
+    let step = &workflow[guard..next];
+    for leftover in [
+        "'HKCU:\\Software\\RunDogTests'",
+        "'HKCU:\\Software\\RunDog'",
+        "'HKCU:\\Software\\RunDog.migrating'",
+        "$_ -like 'RunDog*'",
+        "throw ",
+    ] {
+        assert!(step.contains(leftover), "guard step lacks {leftover}");
+    }
 }

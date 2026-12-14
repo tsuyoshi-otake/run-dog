@@ -881,6 +881,14 @@ pub fn remove_test_hive(path: &str) -> bool {
     Win32Keys.delete_tree(path)
 }
 
+/// Test helper: deletes the shared root of the test hives once no hive is
+/// left under it, so a finished test run leaves no key behind. A root that
+/// still holds a hive is kept.
+#[must_use]
+pub fn remove_test_hive_root_if_empty() -> bool {
+    remove_key_if_empty(TEST_HIVE_ROOT)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
