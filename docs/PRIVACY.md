@@ -20,7 +20,7 @@ so a large user blob cannot stall the reader. Limit fetch does not upload JSONL.
 
 ## Destinations (vendors, not a RunDog server)
 
-There is **no RunDog-owned server**. Nothing is posted to SystemExe or this
+There is **no RunDog-owned server**. Nothing is posted to the author or this
 repository except public GitHub Release metadata that GitHub already hosts.
 
 | Destination | When | What is sent |

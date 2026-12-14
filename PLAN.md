@@ -298,7 +298,7 @@ Win32 adapter はコンパイル検証と、構造体変換などの純粋関数
 ### Phase 0: リポジトリと法務の土台
 
 - このディレクトリを Cargo/Git リポジトリ化する。
-- 自動更新の GitHub Releases を同梱 token なしで参照するため、初期配布では `tsuyoshi-otake` 配下の source/release GitHub リポジトリを public とする。private source と public release repository を分離する配布は、cross-repository publish credential を要するためこの初期 workflow の対象外とする。
+- 自動更新の GitHub Releases を同梱 token なしで参照するため、初期配布では source と release を兼ねる `tsuyoshi-otake/run-dog` リポジトリを public とする。private source と public release repository を分離する配布は、cross-repository publish credential を要するためこの初期 workflow の対象外とする。
 - Rust toolchain、formatter、lint、Release profile を固定する。
 - `LICENSE`、`NOTICE` または `THIRD_PARTY_NOTICES.md` に RunCat365 と Apache-2.0 の帰属を記載する。
 - 画像原本を `assets/source` へ整理し、正規 ICO と Light 版を生成する。
