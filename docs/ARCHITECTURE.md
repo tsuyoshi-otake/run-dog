@@ -15,11 +15,11 @@ workers. There is no GUI framework and no resident poller thread.
 | Kind | Location |
 | --- | --- |
 | Program | `%LOCALAPPDATA%\Programs\RunDog` |
-| Settings | `HKCU\Software\SystemExe\RunDog` |
+| Settings | `HKCU\Software\RunDog` |
 | Startup | `HKCU\...\Run` value `RunDog` |
 | Usage state | `%LOCALAPPDATA%\RunDog\usage` (`rundog-usage-state-2`) |
 | Process diagnostics | `%LOCALAPPDATA%\RunDog\diagnostics` (64 KiB bounded termination log, active-run marker, and bounded live usage status) |
-| Update cache | `%LOCALAPPDATA%\SystemExe\RunDog\updates` |
+| Update cache | `%LOCALAPPDATA%\RunDog\updates` |
 
 Claude and Codex homes are read-only inputs except Claude
 `.credentials.json`, which OAuth refresh may rewrite. They are never the
@@ -29,6 +29,25 @@ On first startup after upgrading, RunDog moves the legacy
 `%LOCALAPPDATA%\SystemExe\RunDog\usage` directory to the current usage-state
 location before loading it. The move stays on the same volume and does not copy
 the state payloads.
+
+RunDog 1.1.56 and earlier kept its settings in
+`HKCU\Software\SystemExe\RunDog`. On every start, after the single-instance
+check and before the first settings read, RunDog retires those names:
+
+- Settings: when only the legacy key exists, its whole tree is copied to
+  `HKCU\Software\RunDog.migrating` and renamed to `HKCU\Software\RunDog`, so the
+  current key never holds a partial copy. An existing current key always wins.
+  The legacy key is deleted afterwards, and its shared parent only when empty.
+  When the copy or rename fails, this process keeps using the legacy key and
+  the next start retries. The outcome is logged as `settings_key_migration` in
+  `termination.log` whenever a legacy key was involved.
+- Update cache: RunDog installers and partial downloads in
+  `%LOCALAPPDATA%\SystemExe\RunDog\updates` are deleted, then each legacy
+  folder that is empty. Nothing is done through a junction or symbolic link.
+- Single instance: a new RunDog also yields to an older one still holding the
+  legacy single-instance mutex.
+
+Every legacy name lives in `src/windows/legacy_identity.rs`.
 
 RunDog creates an active-run marker after acquiring the single-instance mutex
 and removes it only after a controlled exit. A marker found by the next launch

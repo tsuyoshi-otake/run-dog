@@ -10,7 +10,7 @@ use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetS
 
 use crate::core::DiagnosticSnapshot;
 
-use super::usage_store_path::PinnedDirectory;
+use super::{registry::SettingsKeyMigration, usage_store_path::PinnedDirectory};
 
 const MARKER_HEADER: &str = "rundog-active-run-1";
 const MARKER_NAME: &str = "active-run";
@@ -172,6 +172,29 @@ impl RunSession {
     /// Capture the numeric collector state once at message-loop exit.
     /// A missing diagnostics directory or failed write must not affect shutdown.
     pub(super) fn record_usage_diagnostics(&self, snapshot: DiagnosticSnapshot) {
+        self.append_event("usage_diagnostics", &format!("snapshot={snapshot:?}"));
+    }
+
+    /// Records where this run's settings came from when the legacy key was
+    /// involved, so a field report shows a failed migration. Silent when
+    /// there was nothing to migrate, which is every start after the first.
+    /// Records the settings-key migration of this start, in the log's
+    /// `key=value` tokens, unless no legacy key was involved.
+    pub(super) fn record_settings_key_migration(&self, migration: SettingsKeyMigration) {
+        let detail = match migration {
+            SettingsKeyMigration::NothingToMigrate => return,
+            SettingsKeyMigration::Migrated { legacy_removed } => {
+                format!("outcome=migrated legacy_removed={legacy_removed}")
+            }
+            SettingsKeyMigration::CurrentKept { legacy_removed } => {
+                format!("outcome=current_kept legacy_removed={legacy_removed}")
+            }
+            SettingsKeyMigration::Failed => "outcome=failed".to_owned(),
+        };
+        self.append_event("settings_key_migration", &detail);
+    }
+
+    fn append_event(&self, event: &str, detail: &str) {
         let Some(root) = self.root.as_deref() else {
             return;
         };
@@ -182,7 +205,7 @@ impl RunSession {
             &directory,
             root,
             &format!(
-                "{} event=usage_diagnostics run={} pid={} snapshot={snapshot:?}",
+                "{} event={event} run={} pid={} {detail}",
                 utc_now(),
                 self.marker.run_id,
                 self.marker.pid
@@ -318,6 +341,34 @@ mod tests {
 
     fn marker(stamp: &str, pid: u32) -> RunMarker {
         RunMarker::new(stamp.to_owned(), pid, "1.2.3".to_owned())
+    }
+
+    #[test]
+    fn component_settings_key_migration_is_logged_only_when_legacy_was_involved() {
+        use crate::windows::registry::SettingsKeyMigration;
+
+        let root = TestDirectory::new("settings-migration");
+        let session = RunSession::start(
+            Some(root.0.clone()),
+            marker("2026-12-14T00:00:00.000Z", 107),
+        );
+        session.record_settings_key_migration(SettingsKeyMigration::NothingToMigrate);
+        let quiet = fs::read_to_string(root.0.join(LOG_NAME)).expect("log");
+        assert!(!quiet.contains("event=settings_key_migration"));
+
+        session.record_settings_key_migration(SettingsKeyMigration::Failed);
+        session.record_settings_key_migration(SettingsKeyMigration::Migrated {
+            legacy_removed: true,
+        });
+        session.record_settings_key_migration(SettingsKeyMigration::CurrentKept {
+            legacy_removed: false,
+        });
+        let log = fs::read_to_string(root.0.join(LOG_NAME)).expect("log");
+        assert_eq!(log.matches("event=settings_key_migration").count(), 3);
+        assert!(log.contains("pid=107 outcome=failed\n"));
+        assert!(log.contains("pid=107 outcome=migrated legacy_removed=true\n"));
+        assert!(log.contains("pid=107 outcome=current_kept legacy_removed=false\n"));
+        drop(session);
     }
 
     #[test]

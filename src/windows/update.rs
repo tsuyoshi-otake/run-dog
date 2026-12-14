@@ -461,12 +461,34 @@ fn download_installer(
 fn update_directory() -> Result<PathBuf, String> {
     let local_app_data =
         std::env::var_os("LOCALAPPDATA").ok_or_else(|| "LOCALAPPDATA is unavailable".to_owned())?;
-    let directory = PathBuf::from(local_app_data)
-        .join("SystemExe")
-        .join("RunDog")
-        .join("updates");
+    let directory = update_directory_in(Path::new(&local_app_data));
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     Ok(directory)
+}
+
+/// `<local app data>\RunDog\updates`, beside the usage store and diagnostics.
+#[must_use]
+fn update_directory_in(local_app_data: &Path) -> PathBuf {
+    local_app_data.join("RunDog").join("updates")
+}
+
+/// Deletes RunDog installers and partial downloads in `directory`, leaving
+/// any other file. Used for a cache this version no longer writes to.
+pub(super) fn remove_cached_installers(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        let owned = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| is_cached_installer_name(name) || is_update_cache_junk(name));
+        if is_file && owned {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// Keep at most two completed installers. Delete leftover `.part` / failed
@@ -1127,7 +1149,8 @@ mod tests {
     use super::{
         begin_check, cleanup_update_cache, github_redirect_allowed, is_cancelled,
         is_github_download_host, latest_release_body_is_available, parse_https_location,
-        sha256_reader, GitHubRelease, UpdateState, INNO_SILENT_PARAMETERS,
+        remove_cached_installers, sha256_reader, update_directory_in, GitHubRelease, UpdateState,
+        INNO_SILENT_PARAMETERS,
     };
     use std::path::{Path, PathBuf};
 
@@ -1371,6 +1394,36 @@ mod tests {
         assert!(!root.join("RunDog-Setup-1.2.0.exe.part").exists());
         assert!(!root.join("RunDog-Setup-1.1.20.exe.failed").exists());
         assert!(root.join("notes.txt").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn component_update_cache_lives_under_the_product_data_root() {
+        let local = Path::new(r"C:\Users\me\AppData\Local");
+        assert_eq!(
+            update_directory_in(local),
+            local.join("RunDog").join("updates")
+        );
+    }
+
+    #[test]
+    fn component_retired_cache_loses_only_rundog_installers_and_partials() {
+        let root = cache_root("retired");
+        touch(&root.join("RunDog-Setup-1.1.56.exe"));
+        touch(&root.join("rundog-setup-1.1.57.exe"));
+        touch(&root.join("RunDog-Setup-1.1.58.exe.part"));
+        touch(&root.join("RunDog-Setup-1.1.55.exe.failed"));
+        touch(&root.join("notes.txt"));
+        touch(&root.join("OtherApp-Setup-1.0.0.exe"));
+        std::fs::create_dir(root.join("RunDog-Setup-9.9.9.exe")).expect("dir named like one");
+        remove_cached_installers(&root);
+        assert!(!root.join("RunDog-Setup-1.1.56.exe").exists());
+        assert!(!root.join("rundog-setup-1.1.57.exe").exists());
+        assert!(!root.join("RunDog-Setup-1.1.58.exe.part").exists());
+        assert!(!root.join("RunDog-Setup-1.1.55.exe.failed").exists());
+        assert!(root.join("notes.txt").exists());
+        assert!(root.join("OtherApp-Setup-1.0.0.exe").exists());
+        assert!(root.join("RunDog-Setup-9.9.9.exe").is_dir());
         let _ = std::fs::remove_dir_all(root);
     }
 

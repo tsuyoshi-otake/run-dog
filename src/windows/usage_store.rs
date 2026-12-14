@@ -44,10 +44,7 @@ impl FileUsageStore {
     pub fn production(claude: &Path, codex: &Path) -> Option<Self> {
         let current = Self::production_root()?;
         let local = std::env::var_os("LOCALAPPDATA")?;
-        let legacy = PathBuf::from(local)
-            .join("SystemExe")
-            .join("RunDog")
-            .join("usage");
+        let legacy = super::legacy_identity::data_root(Path::new(&local)).join("usage");
         let denied = vec![claude.to_path_buf(), codex.to_path_buf()];
         Some(Self {
             root: select_production_root(&legacy, &current, &denied),
@@ -753,7 +750,7 @@ mod tests {
     #[test]
     fn component_legacy_usage_directory_moves_to_product_root() {
         let base = temp_root("legacy-migration");
-        let legacy = base.join("SystemExe").join("RunDog").join("usage");
+        let legacy = crate::windows::legacy_identity::data_root(&base).join("usage");
         let current = base.join("RunDog").join("usage");
         fs::create_dir_all(&legacy).unwrap();
         for generation in 1..=100 {
@@ -797,7 +794,7 @@ mod tests {
     #[test]
     fn component_valid_product_root_removes_stale_legacy_root() {
         let base = temp_root("legacy-conflict");
-        let legacy = base.join("SystemExe").join("RunDog").join("usage");
+        let legacy = crate::windows::legacy_identity::data_root(&base).join("usage");
         let current = base.join("RunDog").join("usage");
         let mut legacy_store = FileUsageStore::at(legacy.clone());
         let mut legacy_state = sample();
@@ -843,7 +840,12 @@ mod tests {
             return;
         };
         assert!(root.ends_with(std::path::Path::new("RunDog\\usage")));
-        assert!(!root.ends_with(std::path::Path::new("SystemExe\\RunDog\\usage")));
+        let local =
+            std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
+        assert_ne!(
+            root,
+            crate::windows::legacy_identity::data_root(&local).join("usage")
+        );
         let store = FileUsageStore::at(root);
         assert!(!store.refuses_provider_roots(
             std::path::Path::new(r"C:\Users\me\.claude"),

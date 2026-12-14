@@ -2,10 +2,12 @@ use std::{mem::size_of, ptr, sync::Mutex};
 
 use windows_sys::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+    Storage::FileSystem::WRITE_DAC,
     System::{
         LibraryLoader::GetModuleFileNameW,
         Registry::{
-            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+            RegCloseKey, RegCopyTreeW, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW,
+            RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegRenameKey,
             RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD,
             REG_OPTION_NON_VOLATILE, REG_SZ,
         },
@@ -23,7 +25,10 @@ use crate::{
     },
 };
 
-const DEFAULT_SETTINGS_KEY: &str = "Software\\SystemExe\\RunDog";
+const DEFAULT_SETTINGS_KEY: &str = "Software\\RunDog";
+/// Sibling of the settings key that receives a copy before the atomic rename.
+const STAGING_SUFFIX: &str = ".migrating";
+const TEST_HIVE_ROOT: &str = "Software\\RunDogTests";
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const PERSONALIZE_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 const APP_VALUE: &str = "RunDog";
@@ -43,6 +48,10 @@ const MAX_REGISTRY_STRING_BYTES: u32 = 8_192;
 
 static SETTINGS_KEY_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
 
+/// Production settings key for this process when a legacy migration failed.
+/// `None` means `DEFAULT_SETTINGS_KEY`.
+static SESSION_SETTINGS_KEY: Mutex<Option<String>> = Mutex::new(None);
+
 /// Redirects settings persistence to a test-scoped HKCU path. Production code
 /// never calls this; integration tests isolate durable state per run.
 pub fn set_settings_key_override(path: Option<String>) {
@@ -56,7 +65,199 @@ fn settings_key() -> String {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
+        .unwrap_or_else(production_settings_key)
+}
+
+fn production_settings_key() -> String {
+    SESSION_SETTINGS_KEY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
         .unwrap_or_else(|| DEFAULT_SETTINGS_KEY.to_owned())
+}
+
+fn set_session_settings_key(path: Option<String>) {
+    *SESSION_SETTINGS_KEY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
+}
+
+/// Where the production settings live after this start's migration check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettingsKeyMigration {
+    /// No legacy key exists; the current key is used as is.
+    NothingToMigrate,
+    /// The legacy tree was copied and renamed into place as the current key.
+    Migrated { legacy_removed: bool },
+    /// The current key already existed and stays authoritative over the legacy one.
+    CurrentKept { legacy_removed: bool },
+    /// Copy or rename failed. The legacy key is untouched and remains the
+    /// production key for the rest of this process; the next start retries.
+    Failed,
+}
+
+impl SettingsKeyMigration {
+    #[must_use]
+    pub fn legacy_removed(self) -> bool {
+        matches!(
+            self,
+            Self::Migrated {
+                legacy_removed: true
+            } | Self::CurrentKept {
+                legacy_removed: true
+            }
+        )
+    }
+}
+
+/// Moves the production settings out of `legacy` once per process. Must run
+/// after the single-instance check and before any settings read.
+pub(crate) fn migrate_settings_key_from(legacy: &str) -> SettingsKeyMigration {
+    let outcome = migrate_settings_key_with(&mut Win32Keys, legacy, DEFAULT_SETTINGS_KEY);
+    apply_session_settings_key(outcome, legacy);
+    outcome
+}
+
+fn apply_session_settings_key(outcome: SettingsKeyMigration, legacy: &str) {
+    set_session_settings_key((outcome == SettingsKeyMigration::Failed).then(|| legacy.to_owned()));
+}
+
+/// Same algorithm against arbitrary HKCU paths, for live-hive tests. Does not
+/// change which key this process uses.
+#[doc(hidden)]
+#[must_use]
+pub fn migrate_settings_key_between(legacy: &str, current: &str) -> SettingsKeyMigration {
+    migrate_settings_key_with(&mut Win32Keys, legacy, current)
+}
+
+/// Registry operations the migration needs; unit tests inject failures.
+trait KeyOps {
+    fn exists(&mut self, path: &str) -> bool;
+    /// Returns true when `path` is absent afterwards.
+    fn delete_tree(&mut self, path: &str) -> bool;
+    fn copy_tree(&mut self, from: &str, to: &str) -> bool;
+    /// Renames `from` to `to`; both share one parent key.
+    fn rename(&mut self, from: &str, to: &str) -> bool;
+}
+
+fn migrate_settings_key_with(
+    ops: &mut impl KeyOps,
+    legacy: &str,
+    current: &str,
+) -> SettingsKeyMigration {
+    let staging = format!("{current}{STAGING_SUFFIX}");
+    if !ops.exists(legacy) {
+        let _ = ops.delete_tree(&staging);
+        return SettingsKeyMigration::NothingToMigrate;
+    }
+    if ops.exists(current) {
+        let _ = ops.delete_tree(&staging);
+        return SettingsKeyMigration::CurrentKept {
+            legacy_removed: ops.delete_tree(legacy),
+        };
+    }
+    // A staging key left by an interrupted start is never trusted: copy afresh.
+    if ops.delete_tree(&staging) && ops.copy_tree(legacy, &staging) && ops.rename(&staging, current)
+    {
+        return SettingsKeyMigration::Migrated {
+            legacy_removed: ops.delete_tree(legacy),
+        };
+    }
+    let _ = ops.delete_tree(&staging);
+    SettingsKeyMigration::Failed
+}
+
+struct Win32Keys;
+
+impl KeyOps for Win32Keys {
+    fn exists(&mut self, path: &str) -> bool {
+        key_exists(path)
+    }
+
+    fn delete_tree(&mut self, path: &str) -> bool {
+        let wide_path = wide(path);
+        let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide_path.as_ptr()) };
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide_path.as_ptr()) };
+        !key_exists(path)
+    }
+
+    fn copy_tree(&mut self, from: &str, to: &str) -> bool {
+        let Some(source) = open_key(from, KEY_READ) else {
+            return false;
+        };
+        // RegCopyTreeW also copies each key's security descriptor, so the
+        // destination handle needs WRITE_DAC or the copy fails with
+        // ERROR_ACCESS_DENIED.
+        let copied = create_key_with_access(to, KEY_READ | KEY_WRITE | WRITE_DAC).is_some_and(
+            |destination| {
+                let result = unsafe { RegCopyTreeW(source, ptr::null(), destination) };
+                close_key(destination);
+                result == ERROR_SUCCESS
+            },
+        );
+        close_key(source);
+        copied
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> bool {
+        let (Some((from_parent, _)), Some((to_parent, to_leaf))) =
+            (from.rsplit_once('\\'), to.rsplit_once('\\'))
+        else {
+            return false;
+        };
+        if !from_parent.eq_ignore_ascii_case(to_parent) {
+            return false;
+        }
+        let from = wide(from);
+        let to_leaf = wide(to_leaf);
+        (unsafe { RegRenameKey(HKEY_CURRENT_USER, from.as_ptr(), to_leaf.as_ptr()) })
+            == ERROR_SUCCESS
+    }
+}
+
+/// True when the HKCU key at `path` exists and can be opened for reading.
+#[doc(hidden)]
+#[must_use]
+pub fn key_exists(path: &str) -> bool {
+    open_key(path, KEY_READ).map(close_key).is_some()
+}
+
+/// Deletes the HKCU key at `path` only when it has no subkeys and no values.
+/// Shared parents (another product may live there) are otherwise left alone.
+/// Refuses a path directly under HKCU.
+#[doc(hidden)]
+#[must_use]
+pub fn remove_key_if_empty(path: &str) -> bool {
+    if !path.contains('\\') {
+        return false;
+    }
+    let Some(key) = open_key(path, KEY_READ) else {
+        return false;
+    };
+    let mut subkeys = 0_u32;
+    let mut values = 0_u32;
+    let result = unsafe {
+        RegQueryInfoKeyW(
+            key,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+            &mut subkeys,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut values,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    close_key(key);
+    if result != ERROR_SUCCESS || subkeys != 0 || values != 0 {
+        return false;
+    }
+    let path = wide(path);
+    (unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, path.as_ptr()) }) == ERROR_SUCCESS
 }
 
 /// Windows-backed durable store used by the tray adapter.
@@ -71,7 +272,7 @@ impl RegistryStore {
     #[must_use]
     pub fn production() -> Self {
         Self {
-            settings_key: DEFAULT_SETTINGS_KEY.to_owned(),
+            settings_key: production_settings_key(),
             gate: CommitGate::with_clock(unsafe { GetTickCount64() }),
             run_value_name: APP_VALUE.to_owned(),
             use_system_clock: true,
@@ -423,6 +624,7 @@ fn lifecycle_is_tombstoned_at(settings_key: &str) -> bool {
 
 fn is_production_settings_key(path: &str) -> bool {
     path.eq_ignore_ascii_case(DEFAULT_SETTINGS_KEY)
+        || path.eq_ignore_ascii_case(&production_settings_key())
 }
 
 fn clear_tombstone_at(settings_key: &str) -> bool {
@@ -515,6 +717,10 @@ fn open_key(path: &str, access: u32) -> Option<HKEY> {
 }
 
 fn create_key(path: &str) -> Option<HKEY> {
+    create_key_with_access(path, KEY_WRITE | KEY_READ)
+}
+
+fn create_key_with_access(path: &str, access: u32) -> Option<HKEY> {
     let path = wide(path);
     let mut key = ptr::null_mut();
     let mut disposition = 0;
@@ -525,7 +731,7 @@ fn create_key(path: &str) -> Option<HKEY> {
             0,
             ptr::null(),
             REG_OPTION_NON_VOLATILE,
-            KEY_WRITE | KEY_READ,
+            access,
             ptr::null(),
             &mut key,
             &mut disposition,
@@ -659,18 +865,236 @@ fn wide(value: &str) -> Vec<u16> {
 /// Test helper: unique HKCU path outside the production settings subtree.
 #[must_use]
 pub fn test_hive_path(suffix: &str) -> String {
-    format!("Software\\SystemExe\\RunDogTests\\{suffix}")
+    format!("{TEST_HIVE_ROOT}\\{suffix}")
+}
+
+/// Test helper: deletes a hive made by `test_hive_path`, including subkeys.
+/// Refuses every other path, so a test can never delete production state.
+#[must_use]
+pub fn remove_test_hive(path: &str) -> bool {
+    let Some(suffix) = path.strip_prefix(&format!("{TEST_HIVE_ROOT}\\")) else {
+        return false;
+    };
+    if suffix.is_empty() || suffix.starts_with('\\') {
+        return false;
+    }
+    Win32Keys.delete_tree(path)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{test_hive_path, wide, DEFAULT_SETTINGS_KEY};
+    use std::collections::BTreeSet;
+
+    use super::{
+        apply_session_settings_key, is_production_settings_key, migrate_settings_key_with,
+        production_settings_key, remove_test_hive, set_session_settings_key, test_hive_path, wide,
+        KeyOps, SettingsKeyMigration, DEFAULT_SETTINGS_KEY,
+    };
+
+    const LEGACY: &str = "Software\\Former\\RunDog";
+    const CURRENT: &str = "Software\\RunDog";
+    const STAGING: &str = "Software\\RunDog.migrating";
+
+    /// In-memory key set: copy and rename move the legacy "contents" marker.
+    #[derive(Default)]
+    struct FakeKeys {
+        keys: BTreeSet<String>,
+        undeletable: BTreeSet<String>,
+        fail_copy: bool,
+        fail_rename: bool,
+        calls: Vec<String>,
+    }
+
+    impl FakeKeys {
+        fn with(keys: &[&str]) -> Self {
+            Self {
+                keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+                ..Self::default()
+            }
+        }
+
+        fn has(&self, key: &str) -> bool {
+            self.keys.contains(key)
+        }
+    }
+
+    impl KeyOps for FakeKeys {
+        fn exists(&mut self, path: &str) -> bool {
+            self.has(path)
+        }
+
+        fn delete_tree(&mut self, path: &str) -> bool {
+            self.calls.push(format!("delete {path}"));
+            if self.undeletable.contains(path) {
+                return false;
+            }
+            self.keys.remove(path);
+            true
+        }
+
+        fn copy_tree(&mut self, from: &str, to: &str) -> bool {
+            self.calls.push(format!("copy {from} -> {to}"));
+            if self.fail_copy || !self.has(from) {
+                return false;
+            }
+            self.keys.insert(to.to_owned());
+            true
+        }
+
+        fn rename(&mut self, from: &str, to: &str) -> bool {
+            self.calls.push(format!("rename {from} -> {to}"));
+            if self.fail_rename || !self.has(from) || self.has(to) {
+                return false;
+            }
+            self.keys.remove(from);
+            self.keys.insert(to.to_owned());
+            true
+        }
+    }
 
     #[test]
     fn component_live_test_hive_is_outside_production_settings() {
         let path = test_hive_path("isolated");
         assert_ne!(path, DEFAULT_SETTINGS_KEY);
         assert!(!path.starts_with(&format!("{DEFAULT_SETTINGS_KEY}\\")));
+    }
+
+    #[test]
+    fn component_test_hive_removal_refuses_paths_outside_the_test_root() {
+        assert!(!remove_test_hive(DEFAULT_SETTINGS_KEY));
+        assert!(!remove_test_hive("Software\\RunDogTests"));
+        assert!(!remove_test_hive("Software\\RunDogTests\\"));
+        assert!(!remove_test_hive("Software\\RunDogTests\\\\x"));
+        assert!(!remove_test_hive("Software\\RunDogTestsX\\x"));
+    }
+
+    #[test]
+    fn component_legacy_settings_are_copied_then_renamed_into_place() {
+        let mut keys = FakeKeys::with(&[LEGACY]);
+        let outcome = migrate_settings_key_with(&mut keys, LEGACY, CURRENT);
+        assert_eq!(
+            outcome,
+            SettingsKeyMigration::Migrated {
+                legacy_removed: true
+            }
+        );
+        assert!(keys.has(CURRENT));
+        assert!(!keys.has(LEGACY));
+        assert!(!keys.has(STAGING));
+        let copy = keys.calls.iter().position(|call| call.starts_with("copy"));
+        let rename = keys
+            .calls
+            .iter()
+            .position(|call| call.starts_with("rename"));
+        assert!(copy < rename, "copy must finish before the atomic rename");
+        assert_eq!(
+            keys.calls
+                .iter()
+                .filter(|call| call.starts_with("copy"))
+                .count(),
+            1
+        );
+        assert!(keys.calls.contains(&format!("copy {LEGACY} -> {STAGING}")));
+    }
+
+    #[test]
+    fn component_existing_current_key_wins_over_legacy() {
+        let mut keys = FakeKeys::with(&[LEGACY, CURRENT]);
+        let outcome = migrate_settings_key_with(&mut keys, LEGACY, CURRENT);
+        assert_eq!(
+            outcome,
+            SettingsKeyMigration::CurrentKept {
+                legacy_removed: true
+            }
+        );
+        assert!(keys.has(CURRENT));
+        assert!(!keys.has(LEGACY));
+        assert!(!keys.calls.iter().any(|call| call.starts_with("copy")));
+    }
+
+    #[test]
+    fn component_without_legacy_key_nothing_moves_and_stale_staging_goes() {
+        let mut keys = FakeKeys::with(&[STAGING]);
+        assert_eq!(
+            migrate_settings_key_with(&mut keys, LEGACY, CURRENT),
+            SettingsKeyMigration::NothingToMigrate
+        );
+        assert!(!keys.has(STAGING));
+        assert!(!keys.has(CURRENT));
+    }
+
+    #[test]
+    fn component_interrupted_staging_is_discarded_before_copying_again() {
+        let mut keys = FakeKeys::with(&[LEGACY, STAGING]);
+        let outcome = migrate_settings_key_with(&mut keys, LEGACY, CURRENT);
+        assert!(matches!(outcome, SettingsKeyMigration::Migrated { .. }));
+        let delete = keys
+            .calls
+            .iter()
+            .position(|call| call == &format!("delete {STAGING}"));
+        let copy = keys.calls.iter().position(|call| call.starts_with("copy"));
+        assert!(delete.is_some() && delete < copy);
+    }
+
+    #[test]
+    fn component_failed_copy_or_rename_keeps_legacy_and_reports_failure() {
+        for (fail_copy, fail_rename) in [(true, false), (false, true)] {
+            let mut keys = FakeKeys::with(&[LEGACY]);
+            keys.fail_copy = fail_copy;
+            keys.fail_rename = fail_rename;
+            assert_eq!(
+                migrate_settings_key_with(&mut keys, LEGACY, CURRENT),
+                SettingsKeyMigration::Failed
+            );
+            assert!(keys.has(LEGACY), "legacy settings must survive a failure");
+            assert!(!keys.has(CURRENT));
+            assert!(!keys.has(STAGING), "a failed attempt leaves no staging key");
+        }
+    }
+
+    #[test]
+    fn component_undeletable_staging_fails_instead_of_merging_into_it() {
+        let mut keys = FakeKeys::with(&[LEGACY, STAGING]);
+        keys.undeletable.insert(STAGING.to_owned());
+        assert_eq!(
+            migrate_settings_key_with(&mut keys, LEGACY, CURRENT),
+            SettingsKeyMigration::Failed
+        );
+        assert!(!keys.calls.iter().any(|call| call.starts_with("copy")));
+        assert!(keys.has(LEGACY));
+    }
+
+    #[test]
+    fn component_undeletable_legacy_after_rename_is_still_migrated() {
+        let mut keys = FakeKeys::with(&[LEGACY]);
+        keys.undeletable.insert(LEGACY.to_owned());
+        let outcome = migrate_settings_key_with(&mut keys, LEGACY, CURRENT);
+        assert_eq!(
+            outcome,
+            SettingsKeyMigration::Migrated {
+                legacy_removed: false
+            }
+        );
+        assert!(!outcome.legacy_removed());
+        assert!(keys.has(CURRENT));
+    }
+
+    #[test]
+    fn component_failed_migration_keeps_the_legacy_key_for_this_session() {
+        apply_session_settings_key(SettingsKeyMigration::Failed, LEGACY);
+        assert_eq!(production_settings_key(), LEGACY);
+        assert!(
+            is_production_settings_key(LEGACY),
+            "the session key must be protected like the default key"
+        );
+        apply_session_settings_key(
+            SettingsKeyMigration::Migrated {
+                legacy_removed: true,
+            },
+            LEGACY,
+        );
+        assert_eq!(production_settings_key(), DEFAULT_SETTINGS_KEY);
+        set_session_settings_key(None);
     }
 
     #[test]

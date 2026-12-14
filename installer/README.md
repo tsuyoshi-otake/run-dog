@@ -32,19 +32,24 @@ ISCC.exe from Inno Setup 6 must be installed. The script builds the Rust
 release executable, creates dist\RunDog-Setup-x64.exe, and writes its sidecar
 checksum. It deliberately does not sign either artifact.
 
-Downloaded installers live in `%LOCALAPPDATA%\SystemExe\RunDog\updates` as
+Downloaded installers live in `%LOCALAPPDATA%\RunDog\updates` as
 `RunDog-Setup-<version>.exe`. The updater keeps at most two completed
 installers and deletes leftover `.part` / `.failed` files. It never deletes
 the installer it is about to launch.
 
 Usage state lives in `%LOCALAPPDATA%\RunDog\usage`. On the first startup after
 upgrading, RunDog moves the legacy `%LOCALAPPDATA%\SystemExe\RunDog\usage`
-directory there without copying its contents.
+directory there without copying its contents. Settings move from the legacy
+`HKCU\Software\SystemExe\RunDog` to `HKCU\Software\RunDog` the same way, and
+the legacy update cache is emptied; see
+[docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md).
 
 Uninstall (Windows Settings → Apps → RunDog) removes `{app}`, shortcuts, the
-HKCU Run value `RunDog`, `HKCU\Software\SystemExe\RunDog`,
-`%LOCALAPPDATA%\RunDog`, and `%LOCALAPPDATA%\SystemExe\RunDog`. It must not name
-or touch Claude or Codex homes. The table is
+HKCU Run value `RunDog`, `HKCU\Software\RunDog`,
+`HKCU\Software\RunDog.migrating`, `HKCU\Software\SystemExe\RunDog`,
+`%LOCALAPPDATA%\RunDog`, and `%LOCALAPPDATA%\SystemExe\RunDog`, then the legacy
+parents `HKCU\Software\SystemExe` and `%LOCALAPPDATA%\SystemExe` only when they
+are empty. It must not name or touch Claude or Codex homes. The table is
 [docs/UNINSTALL.md](../docs/UNINSTALL.md).
 
 ## Hosted lifecycle verification

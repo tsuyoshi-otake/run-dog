@@ -6,7 +6,7 @@ The GitHub Pages copy lives in [`docs/i18n.js`](i18n.js) `privacyBody`.
 ## Files read on the machine
 
 - Windows APIs for CPU, memory, GPU, and system-volume storage. These stay local.
-- Settings in `HKCU\Software\SystemExe\RunDog`.
+- Settings in `HKCU\Software\RunDog`.
 - Claude Code JSONL under `%USERPROFILE%\.claude\projects\` (or `%CLAUDE_CONFIG_DIR%\projects\`).
 - Claude credentials at `%USERPROFILE%\.claude\.credentials.json` (or the config-dir equivalent).
 - Only when there is no Claude login: Claude Code settings at `%USERPROFILE%\.claude\settings.json` (`apiKeyHelper`, `env`) and whether the `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` environment variables are set, so the card can read `Claude API`. Only the presence of a key is checked. Its value is not stored, logged, or sent.
