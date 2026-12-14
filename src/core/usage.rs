@@ -585,9 +585,9 @@ fn entry_prompt_tier(
 /// table and its dated revisions to this value; a matching-rule change is not
 /// covered by the pin and needs the bump by hand. Real revisions start at 1;
 /// a checkpoint without the field reads as 0.
-pub const PRICING_REVISION: u32 = 2;
+pub const PRICING_REVISION: u32 = 3;
 
-fn pricing_table() -> [ModelPricing; 74] {
+fn pricing_table() -> [ModelPricing; 75] {
     [
         entry_cache_read("claude-fable-5-2-fast", 16.0, 0.4, 80.0),
         entry_cache_read("claude-mythos-5-2-fast", 16.0, 0.4, 80.0),
@@ -626,6 +626,7 @@ fn pricing_table() -> [ModelPricing; 74] {
         entry("claude-3-opus", 15.0, 75.0),
         entry("claude-3-sonnet", 3.0, 15.0),
         entry("claude-3-haiku", 0.25, 1.25),
+        entry_long_context("gpt-6.3-astra", 8.0, 0.4, 40.0),
         entry_long_context("gpt-6.2-astra", 8.0, 0.4, 40.0),
         entry_long_context("gpt-6.2-sol", 2.0, 0.1, 10.0),
         entry_long_context("gpt-6-astra", 10.0, 1.0, 50.0),
@@ -1388,6 +1389,45 @@ mod tests {
     }
 
     #[test]
+    fn component_gpt63_astra_follows_published_rates() {
+        let standard = TokenUsage {
+            input: 1_000_000,
+            output: 1_000_000,
+            ..TokenUsage::default()
+        };
+        let cached = TokenUsage {
+            cached_input: 1_000_000,
+            ..TokenUsage::default()
+        };
+        let long = TokenUsage {
+            long_context_input: standard.input,
+            long_context_output: standard.output,
+            ..standard
+        };
+        let long_cached = TokenUsage {
+            long_context_cached_input: cached.cached_input,
+            ..cached
+        };
+
+        // Astra keeps the GPT-6.2 Astra rates: $8 / $0.40 / $40; above 272K $16 / $0.80 / $60.
+        assert_eq!(cost_cents("gpt-6.3-astra", standard, None), Some(4_800));
+        assert_eq!(
+            cost_cents("gpt-6.3-astra-20261212", standard, None),
+            Some(4_800)
+        );
+        assert_eq!(cost_cents("gpt-6.3-astra", cached, None), Some(40));
+        assert_eq!(cost_cents("gpt-6.3-astra", long, None), Some(7_600));
+        assert_eq!(cost_cents("gpt-6.3-astra", long_cached, None), Some(80));
+        assert!(is_long_context_request("gpt-6.3-astra", 272_001));
+        assert!(!is_long_context_request("gpt-6.3-astra", 272_000));
+
+        // The new key leaves the earlier Astra rows alone.
+        assert_eq!(cost_cents("gpt-6.2-astra", standard, None), Some(4_800));
+        assert_eq!(cost_cents("gpt-6-astra", standard, None), Some(6_000));
+        assert_eq!(cost_cents("gpt-6-astra", cached, None), Some(100));
+    }
+
+    #[test]
     fn component_pricing_revision_is_bumped_whenever_a_rate_changes() {
         // FNV-1a over every key's rates on both sides of each dated revision.
         // A new revision date must be added to `days`.
@@ -1419,7 +1459,7 @@ mod tests {
         }
         assert_eq!(
             (PRICING_REVISION, hash),
-            (2, 0xa7c3_e34f_2c88_c2c0_u64),
+            (3, 0xdecc_5ba7_3e2f_c260_u64),
             "price table changed: bump PRICING_REVISION (rebuilds persisted totals), then this pin"
         );
     }
