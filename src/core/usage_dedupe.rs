@@ -1,10 +1,13 @@
-//! Bounded, per-file usage-event deduplication matching otak-usage.
+//! Usage-event deduplication.
+//!
+//! Each source file has a [`FileDedupeWindow`]. Claude requests are also unique
+//! across files ([`CountedRequests`]), because a resumed or forked session
+//! starts with a copy of the earlier transcript (#131).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::TokenUsage;
+use super::{FileDayContrib, TokenUsage};
 
-pub const SEEN_CAP_CLAUDE: usize = 512;
 pub const SEEN_CAP_CODEX: usize = 32;
 pub const PENDING_CAP_CLAUDE: usize = 32;
 pub const PENDING_RETENTION_MS: u64 = 30 * 60 * 1_000;
@@ -37,8 +40,8 @@ pub struct ClaudePendingUsage {
     pub usage: TokenUsage,
 }
 
-/// Runtime state for one source file. Membership is O(1); the bounded order
-/// queues reproduce otak-usage's oldest-first eviction and revision window.
+/// Runtime state for one source file. Membership is O(1); the order queues give
+/// oldest-first eviction and the bounded revision window.
 #[derive(Clone, Debug, Default)]
 pub struct FileDedupeWindow {
     order: VecDeque<UsageDedupeKey>,
@@ -82,18 +85,15 @@ impl FileDedupeWindow {
         self.pending.get(&key)
     }
 
-    /// Add or supersede a key and anchor it at the newest position.
+    /// Add or supersede a key and anchor it at the newest position. Without a
+    /// `seen_cap` the window keeps every key until `retain_month`.
     pub fn remember(
         &mut self,
         key: UsageDedupeKey,
         revision: Option<ClaudePendingUsage>,
-        seen_cap: usize,
+        seen_cap: Option<usize>,
     ) {
-        if self.seen.remove(&key) {
-            self.order.retain(|existing| *existing != key);
-            self.recent_order.retain(|existing| *existing != key);
-            self.remove_pending(key);
-        }
+        self.forget(key);
         self.order.push_back(key);
         self.recent_order.push_back(key);
         self.seen.insert(key);
@@ -105,13 +105,24 @@ impl FileDedupeWindow {
                 self.remove_pending(oldest);
             }
         }
-        while self.order.len() > seen_cap {
+        while seen_cap.is_some_and(|cap| self.order.len() > cap) {
             if let Some(oldest) = self.order.pop_front() {
                 self.seen.remove(&oldest);
                 self.recent_order.retain(|existing| *existing != oldest);
                 self.remove_pending(oldest);
             }
         }
+    }
+
+    /// Drops one key. False when this file does not hold it.
+    pub fn forget(&mut self, key: UsageDedupeKey) -> bool {
+        let held = self.seen.remove(&key);
+        if held {
+            remove_newest(&mut self.order, key);
+            remove_newest(&mut self.recent_order, key);
+            self.remove_pending(key);
+        }
+        held
     }
 
     pub fn clear_pending(&mut self) -> bool {
@@ -144,6 +155,74 @@ impl FileDedupeWindow {
 
     fn remove_pending(&mut self, key: UsageDedupeKey) {
         self.pending.remove(&key);
+    }
+}
+
+/// A superseded key is one of the newest, so search from the back.
+fn remove_newest(order: &mut VecDeque<UsageDedupeKey>, key: UsageDedupeKey) {
+    if let Some(index) = order.iter().rposition(|existing| *existing == key) {
+        order.remove(index);
+    }
+}
+
+/// What one counted request added to the totals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CountedShare {
+    pub day: u32,
+    pub total_tokens: u64,
+    pub contrib: FileDayContrib,
+}
+
+/// The Claude requests counted this month, whichever transcript counted them.
+///
+/// Exactly one transcript owns a counted request: the key sits in that file's
+/// [`FileDedupeWindow`], which is what the checkpoint stores. This map covers
+/// the union of those windows, so a Claude window never evicts a key before the
+/// month ends, and a transcript that is replayed from its start releases its
+/// own keys first.
+///
+/// A session forked while a request streams leaves copies that end at different
+/// revisions. The largest one counts, so its transcript takes the request over.
+/// That needs the share to replace, which is unknown (`None`) for a request
+/// restored from a checkpoint without its revision state.
+#[derive(Debug, Default)]
+pub struct CountedRequests {
+    shares: HashMap<UsageDedupeKey, Option<CountedShare>>,
+}
+
+impl CountedRequests {
+    #[must_use]
+    pub fn contains(&self, key: UsageDedupeKey) -> bool {
+        self.shares.contains_key(&key)
+    }
+
+    /// The counted share that a copy with `total_tokens` has to replace. None
+    /// when the counted revision is the same, larger, or unknown.
+    #[must_use]
+    pub fn outgrown_by(&self, key: UsageDedupeKey, total_tokens: u64) -> Option<CountedShare> {
+        self.shares
+            .get(&key)
+            .copied()
+            .flatten()
+            .filter(|share| total_tokens > share.total_tokens)
+    }
+
+    pub fn record(&mut self, key: UsageDedupeKey, share: Option<CountedShare>) {
+        self.shares.insert(key, share);
+    }
+
+    pub fn release(&mut self, keys: &[UsageDedupeKey]) {
+        for key in keys {
+            self.shares.remove(key);
+        }
+    }
+
+    pub fn retain_month(&mut self, month_start: u32) {
+        self.shares.retain(|key, _| key.month >= month_start);
+    }
+
+    pub fn clear(&mut self) {
+        self.shares = HashMap::new();
     }
 }
 
@@ -193,10 +272,10 @@ fn digest(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        claude_dedupe_digest, codex_dedupe_digest, hex_decode, ClaudePendingUsage,
-        FileDedupeWindow, UsageDedupeKey, PENDING_CAP_CLAUDE, SEEN_CAP_CLAUDE,
+        claude_dedupe_digest, codex_dedupe_digest, hex_decode, ClaudePendingUsage, CountedRequests,
+        CountedShare, FileDedupeWindow, UsageDedupeKey, PENDING_CAP_CLAUDE,
     };
-    use crate::core::TokenUsage;
+    use crate::core::{FileDayContrib, TokenUsage};
 
     fn key(digest: u64) -> UsageDedupeKey {
         UsageDedupeKey::new(digest, 20_260_901)
@@ -236,10 +315,10 @@ mod tests {
     #[test]
     fn component_window_suppresses_duplicates_and_reanchors_revisions() {
         let mut window = FileDedupeWindow::default();
-        window.remember(key(1), Some(pending(1)), 32);
+        window.remember(key(1), Some(pending(1)), Some(32));
         assert!(window.contains(key(1)));
-        window.remember(key(2), None, 32);
-        window.remember(key(1), Some(pending(3)), 32);
+        window.remember(key(2), None, Some(32));
+        window.remember(key(1), Some(pending(3)), Some(32));
         assert_eq!(window.seen_keys(), vec![key(2), key(1)]);
         assert_eq!(window.pending(key(1)).unwrap().usage.output, 3);
     }
@@ -248,24 +327,66 @@ mod tests {
     fn component_window_bounds_presence_and_supersede_state_separately() {
         let mut window = FileDedupeWindow::default();
         for value in 0..64 {
-            window.remember(key(value), Some(pending(value)), 512);
+            window.remember(key(value), Some(pending(value)), None);
         }
         assert_eq!(window.pending_values().len(), PENDING_CAP_CLAUDE);
         assert!(window.pending(key(63)).is_some());
         assert!(window.pending(key(31)).is_none());
-        for value in 64..600 {
-            window.remember(key(value), None, 32);
+        for value in 64..2_000 {
+            window.remember(key(value), None, None);
+        }
+        assert_eq!(window.seen_keys().len(), 2_000);
+        assert!(window.contains(key(0)));
+        for value in 2_000..2_600 {
+            window.remember(key(value), None, Some(32));
         }
         assert_eq!(window.seen_keys().len(), 32);
         assert!(!window.contains(key(0)));
     }
 
     #[test]
+    fn component_only_a_larger_copy_replaces_a_counted_request() {
+        let share = CountedShare {
+            day: 20_260_901,
+            total_tokens: 10,
+            contrib: FileDayContrib::default(),
+        };
+        let mut counted = CountedRequests::default();
+        assert!(!counted.contains(key(1)));
+        assert_eq!(counted.outgrown_by(key(1), 11), None);
+        counted.record(key(1), Some(share));
+        counted.record(key(2), None);
+        assert!(counted.contains(key(1)) && counted.contains(key(2)));
+        assert_eq!(counted.outgrown_by(key(1), 10), None);
+        assert_eq!(counted.outgrown_by(key(1), 11), Some(share));
+        assert_eq!(counted.outgrown_by(key(2), 11), None, "unknown share");
+
+        counted.release(&[key(1), key(9)]);
+        assert!(!counted.contains(key(1)));
+        counted.retain_month(20_261_001);
+        assert!(!counted.contains(key(2)), "a new month starts empty");
+        counted.record(key(1), None);
+        counted.clear();
+        assert!(!counted.contains(key(1)));
+    }
+
+    #[test]
+    fn component_window_forgets_one_key_with_its_revision_state() {
+        let mut window = FileDedupeWindow::default();
+        window.remember(key(1), Some(pending(1)), None);
+        window.remember(key(2), Some(pending(2)), None);
+        assert!(window.forget(key(1)));
+        assert!(!window.forget(key(1)));
+        assert_eq!(window.seen_keys(), vec![key(2)]);
+        assert_eq!(window.pending_values().len(), 1);
+    }
+
+    #[test]
     fn component_revision_state_expires_after_thirty_two_new_file_events() {
         let mut window = FileDedupeWindow::default();
-        window.remember(key(1), Some(pending(1)), SEEN_CAP_CLAUDE);
+        window.remember(key(1), Some(pending(1)), None);
         for value in 2..=33 {
-            window.remember(key(value), None, SEEN_CAP_CLAUDE);
+            window.remember(key(value), None, None);
         }
 
         assert!(window.contains(key(1)));

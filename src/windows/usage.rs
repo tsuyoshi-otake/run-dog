@@ -53,12 +53,13 @@ use crate::core::{
     local_ymd, parse_rfc3339_ms, persist_result_code, persist_result_detail, rebuild_reason_code,
     record_spawn_failure, reject_late_result, should_start_fetch, start_fetch,
     windows_tz_bias_minutes, ymd_iso, ymd_key, CheckpointSource, ClaudePendingUsage,
-    CodexTokenTotals, CursorKind, CursorRebuildReason, DiagnosticEvent, DiagnosticKind,
-    DiagnosticRing, DiagnosticSnapshot, FetchErrorKind, FetchOutcome, FileCheckpointKey,
-    FileDayContrib, FileDedupeWindow, LimitWindow, LoadStatus, PersistStatus, ProviderFetchKind,
-    ProviderFetchState, ProviderUsage, RebuildState, RescanReason, RestoreResult, StartupMode,
-    TokenUsage, UsageCursor, UsageDedupeKey, UsageSnapshot, UsageState, PENDING_RETENTION_MS,
-    PRICING_REVISION, SEEN_CAP_CLAUDE, SEEN_CAP_CODEX, USAGE_STATE_SCHEMA_VERSION,
+    CodexTokenTotals, CountedRequests, CountedShare, CursorKind, CursorRebuildReason,
+    DiagnosticEvent, DiagnosticKind, DiagnosticRing, DiagnosticSnapshot, FetchErrorKind,
+    FetchOutcome, FileCheckpointKey, FileDayContrib, FileDedupeWindow, LimitWindow, LoadStatus,
+    PersistStatus, ProviderFetchKind, ProviderFetchState, ProviderUsage, RebuildState,
+    RescanReason, RestoreResult, StartupMode, TokenUsage, UsageCursor, UsageDedupeKey,
+    UsageSnapshot, UsageState, PENDING_RETENTION_MS, PRICING_REVISION, SEEN_CAP_CODEX,
+    USAGE_STATE_SCHEMA_VERSION,
 };
 
 #[cfg(test)]
@@ -244,6 +245,8 @@ pub struct UsageCollector {
     day_key: u32,
     last_collected_ms: u64,
     file_checkpoint: HashMap<FileCheckpointKey, UsageCursor>,
+    /// Covers the dedupe windows of all Claude cursors, live or stored.
+    counted_requests: CountedRequests,
     retirement: VecDeque<(PathBuf, SourceKind)>,
     retired_paths: HashSet<PathBuf>,
     last_discover_ms: u64,
@@ -434,6 +437,7 @@ impl UsageCollector {
             day_key: 0,
             last_collected_ms: 0,
             file_checkpoint: HashMap::new(),
+            counted_requests: CountedRequests::default(),
             retirement: VecDeque::new(),
             retired_paths: HashSet::new(),
             last_discover_ms: 0,
@@ -873,10 +877,10 @@ impl UsageCollector {
             self.begin_month_rescan(window, unix_now_ms());
             return;
         }
-        if state.schema_version < 7 {
-            // Schemas before 7 lack per-file contributions, so a later rebuild
-            // could not subtract the stale share. Rebuild once instead of
-            // restoring accounting that a rewrite would silently double count.
+        if state.schema_version < USAGE_STATE_SCHEMA_VERSION {
+            // Schemas before 7 lack per-file contributions, and schema 7 counted
+            // a Claude request once per transcript that contains it (#131).
+            // Rebuild once instead of restoring totals with copies in them.
             self.record_diag(
                 DiagnosticKind::RestoreResult,
                 RestoreResult::Rebuilding as u64,
@@ -887,7 +891,7 @@ impl UsageCollector {
                 RescanReason::UsageAccountingSchema as u64,
                 0,
             );
-            self.begin_month_rescan(window, unix_now_ms());
+            self.rescan_keeping_deleted_logs(window, state.cursors);
             return;
         }
         if state.pricing_revision != PRICING_REVISION {
@@ -904,7 +908,7 @@ impl UsageCollector {
                 RescanReason::PricingRevision as u64,
                 0,
             );
-            self.begin_month_rescan(window, unix_now_ms());
+            self.rescan_keeping_deleted_logs(window, state.cursors);
             return;
         }
         self.snapshot = state.aggregate.snapshot;
@@ -921,7 +925,7 @@ impl UsageCollector {
             self.begin_month_rescan(window, unix_now_ms());
             return;
         }
-        self.checkpoint_dirty = state.schema_version < USAGE_STATE_SCHEMA_VERSION;
+        self.checkpoint_dirty = false;
         self.snapshot.month_scan_in_progress = !state.aggregate.catch_up_done;
         if state.aggregate.month_start != window.month_start {
             self.snapshot.claude.clear_month_cost();
@@ -944,23 +948,113 @@ impl UsageCollector {
         }
         self.month_key = window.month_start;
         self.day_key = window.today;
-        self.file_checkpoint = state
-            .cursors
-            .into_iter()
-            .map(|mut cursor| {
-                cursor
-                    .active_month
-                    .get_or_insert(state.aggregate.month_start);
-                let key = match cursor.kind {
-                    CursorKind::Claude => FileCheckpointKey::Claude(cursor.logical_id.clone()),
-                    CursorKind::Codex => FileCheckpointKey::Codex(cursor.logical_id.clone()),
-                };
-                (key, cursor)
-            })
-            .collect();
+        self.file_checkpoint = HashMap::with_capacity(state.cursors.len());
+        for mut cursor in state.cursors {
+            cursor
+                .active_month
+                .get_or_insert(state.aggregate.month_start);
+            self.restore_stored_cursor(cursor);
+        }
         self.catch_up = !state.aggregate.catch_up_done;
         self.last_discover_ms = 0;
         self.queue_retirement();
+    }
+
+    fn restore_stored_cursor(&mut self, cursor: UsageCursor) {
+        let key = match cursor.kind {
+            CursorKind::Claude => {
+                for key in &cursor.seen_keys {
+                    self.counted_requests.record(*key, None);
+                }
+                for event in &cursor.claude_pending {
+                    let share = counted_share(event.day, &event.model, event.usage);
+                    self.counted_requests.record(event.key, Some(share));
+                }
+                FileCheckpointKey::Claude(cursor.logical_id.clone())
+            }
+            CursorKind::Codex => FileCheckpointKey::Codex(cursor.logical_id.clone()),
+        };
+        self.file_checkpoint.insert(key, cursor);
+    }
+
+    /// Replays this month from the logs on disk, for a change in how events are
+    /// counted or priced. A log deleted since cannot be replayed, so its stored
+    /// share stays, at the rates it was counted at (#131).
+    fn rescan_keeping_deleted_logs(&mut self, window: DayWindow, cursors: Vec<UsageCursor>) {
+        self.begin_month_rescan(window, unix_now_ms());
+        for mut cursor in cursors {
+            cursor
+                .contrib_days
+                .retain(|(day, _)| window.contains_month_day(*day));
+            if cursor.contrib_days.is_empty() {
+                continue;
+            }
+            let (key, target) = match cursor.kind {
+                CursorKind::Claude => (
+                    FileCheckpointKey::Claude(cursor.logical_id.clone()),
+                    &mut self.snapshot.claude,
+                ),
+                CursorKind::Codex => (
+                    FileCheckpointKey::Codex(cursor.logical_id.clone()),
+                    &mut self.snapshot.codex,
+                ),
+            };
+            let path = checkpoint_disk_path(&self.claude_dir, &self.codex_home, &key);
+            // Any other error can be temporary: that log is read again later.
+            let deleted = fs::symlink_metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if !deleted {
+                continue;
+            }
+            add_file_contrib(target, window.today, &cursor.contrib_days);
+            cursor
+                .seen_keys
+                .retain(|key| key.month >= window.month_start);
+            // The revisions in progress were priced by the old rules.
+            cursor.claude_pending.clear();
+            self.restore_stored_cursor(cursor);
+        }
+    }
+
+    /// Takes a request away from the transcript that counted it, because another
+    /// transcript holds a later revision. False when no transcript owns it.
+    fn withdraw_request(&mut self, key: UsageDedupeKey, share: CountedShare, today: u32) -> bool {
+        let live = self.files.values_mut().find_map(|cursor| {
+            (cursor.kind == SourceKind::Claude && cursor.dedupe.forget(key))
+                .then(|| cursor.contrib_days.get_mut(&share.day))
+        });
+        let day = if let Some(day) = live {
+            day
+        } else {
+            let (claude_dir, codex_home, files) = (&self.claude_dir, &self.codex_home, &self.files);
+            // Not registered yet, or deleted. The stored cursor of a live file
+            // is out of date and must not be mistaken for the owner.
+            let stored = self.file_checkpoint.iter_mut().find(|(id, cursor)| {
+                matches!(id, FileCheckpointKey::Claude(_))
+                    && cursor.seen_keys.contains(&key)
+                    && !files.contains_key(&checkpoint_disk_path(claude_dir, codex_home, id))
+            });
+            let Some((_, cursor)) = stored else {
+                return false;
+            };
+            cursor.seen_keys.retain(|seen| *seen != key);
+            cursor.claude_pending.retain(|event| event.key != key);
+            cursor
+                .contrib_days
+                .iter_mut()
+                .find_map(|(day, contrib)| (*day == share.day).then_some(contrib))
+        };
+        if let Some(contrib) = day {
+            contrib.nanos = contrib.nanos.saturating_sub(share.contrib.nanos);
+            contrib.input = contrib.input.saturating_sub(share.contrib.input);
+            contrib.output = contrib.output.saturating_sub(share.contrib.output);
+        }
+        subtract_file_contrib(
+            &mut self.snapshot.claude,
+            today,
+            [(share.day, share.contrib)],
+        );
+        true
     }
 
     fn build_state(&self, window: DayWindow) -> UsageState {
@@ -1121,6 +1215,7 @@ impl UsageCollector {
                 .contrib_days
                 .retain(|(day, _)| *day >= window.month_start);
         }
+        self.counted_requests.retain_month(window.month_start);
         // Cached directory listings and failed discovery paths must not outlive
         // their month indefinitely. Discovery repopulates these lazily.
         self.dirs = HashMap::new();
@@ -1264,6 +1359,7 @@ impl UsageCollector {
         self.day_key = window.today;
         self.last_collected_ms = 0;
         self.file_checkpoint.clear();
+        self.counted_requests.clear();
         self.retirement.clear();
         self.retired_paths.clear();
         self.files.clear();
@@ -1658,7 +1754,10 @@ impl UsageCollector {
                     // contribution is stale now; remove it so the full replay
                     // below rebuilds exactly what the file still contains.
                     let target = match kind {
-                        SourceKind::Claude => &mut self.snapshot.claude,
+                        SourceKind::Claude => {
+                            self.counted_requests.release(&cursor.seen_keys);
+                            &mut self.snapshot.claude
+                        }
                         SourceKind::Codex => &mut self.snapshot.codex,
                     };
                     subtract_file_contrib(
@@ -1678,8 +1777,7 @@ impl UsageCollector {
             } else {
                 stored.and_then(|cursor| cursor.last_model.clone())
             };
-            // A replayed file dedupes within its own fresh window: the stored
-            // window cannot span a whole-file replay anyway.
+            // A replayed file dedupes within its own fresh window.
             let mut dedupe = if rebuild.is_some() {
                 FileDedupeWindow::default()
             } else {
@@ -1767,10 +1865,12 @@ impl UsageCollector {
                 cursor.discard_offset = None;
                 cursor.last_model = None;
                 cursor.waiting_incomplete = false;
-                // The replay dedupes within a fresh window: the old window
-                // cannot span a whole-file replay anyway, and keeping its
-                // partial keys is what produced the double-count cascade.
-                cursor.dedupe = FileDedupeWindow::default();
+                // The replay dedupes within a fresh window: keeping partial
+                // keys is what produced the double-count cascade.
+                let replayed = std::mem::take(&mut cursor.dedupe);
+                if cursor.kind == SourceKind::Claude {
+                    self.counted_requests.release(&replayed.seen_keys());
+                }
                 stale_contrib = Some(std::mem::take(&mut cursor.contrib_days));
             }
             if now_ms.saturating_sub(mtime_ms) > PENDING_RETENTION_MS
@@ -1888,8 +1988,8 @@ impl UsageCollector {
             if let Some(digest) = digest {
                 let key = UsageDedupeKey::new(digest, ymd_key(year, month, 1));
                 let seen_cap = match kind {
-                    SourceKind::Claude => SEEN_CAP_CLAUDE,
-                    SourceKind::Codex => SEEN_CAP_CODEX,
+                    SourceKind::Claude => None,
+                    SourceKind::Codex => Some(SEEN_CAP_CODEX),
                 };
                 let revision = (kind == SourceKind::Claude).then(|| ClaudePendingUsage {
                     key,
@@ -1907,36 +2007,33 @@ impl UsageCollector {
                     if event.usage.total_tokens() <= previous.usage.total_tokens() {
                         continue;
                     }
-                    let old_day_iso = format!(
-                        "{:04}-{:02}-{:02}",
-                        previous.day / 10_000,
-                        (previous.day / 100) % 100,
-                        previous.day % 100
+                    let stale = counted_share(previous.day, &previous.model, previous.usage);
+                    subtract_file_contrib(
+                        &mut self.snapshot.claude,
+                        window.today,
+                        [(stale.day, stale.contrib)],
                     );
-                    let old_nanos = cost_nanos(&previous.model, previous.usage, Some(&old_day_iso))
-                        .unwrap_or(0);
-                    self.snapshot.claude.subtract_month_nanos(old_nanos);
-                    self.snapshot.claude.month_input_tokens = self
-                        .snapshot
-                        .claude
-                        .month_input_tokens
-                        .saturating_sub(previous.usage.processed_input_tokens());
-                    self.snapshot.claude.month_output_tokens = self
-                        .snapshot
-                        .claude
-                        .month_output_tokens
-                        .saturating_sub(previous.usage.processed_output_tokens());
-                    if previous.day == window.today {
-                        self.snapshot.claude.subtract_today_nanos(old_nanos);
+                    let delta = contrib_delta.entry(stale.day).or_default();
+                    delta.nanos -= i128::from(stale.contrib.nanos);
+                    delta.input -= i128::from(stale.contrib.input);
+                    delta.output -= i128::from(stale.contrib.output);
+                } else if kind == SourceKind::Claude && self.counted_requests.contains(key) {
+                    // Another transcript has counted this request. Its share
+                    // stays unless the copy here is a later revision.
+                    let total_tokens = event.usage.total_tokens();
+                    let Some(stale) = self.counted_requests.outgrown_by(key, total_tokens) else {
+                        continue;
+                    };
+                    if !self.withdraw_request(key, stale, window.today) {
+                        continue;
                     }
-                    let delta = contrib_delta.entry(previous.day).or_default();
-                    delta.nanos -= i128::from(old_nanos);
-                    delta.input -= i128::from(previous.usage.processed_input_tokens());
-                    delta.output -= i128::from(previous.usage.processed_output_tokens());
-                } else {
-                    // Count each file-local event once. `total_token_usage` is
-                    // cumulative and intentionally has no role in this decision.
                 }
+                if kind == SourceKind::Claude {
+                    let share = counted_share(day, &event.model, event.usage);
+                    self.counted_requests.record(key, Some(share));
+                }
+                // Codex events are unique per file. `total_token_usage` is
+                // cumulative and intentionally has no role in this decision.
                 dedupe.remember(key, revision, seen_cap);
             }
             let day_iso = ymd_iso(year, month, day_of_month);
@@ -3970,6 +4067,36 @@ fn restored_cursor_offset(
     (cursor.offset.min(size), None)
 }
 
+/// What a Claude request adds to the totals.
+fn counted_share(day: u32, model: &str, usage: TokenUsage) -> CountedShare {
+    let day_iso = ymd_iso(
+        (day / 10_000) as i32,
+        (day / 100 % 100) as u8,
+        (day % 100) as u8,
+    );
+    CountedShare {
+        day,
+        total_tokens: usage.total_tokens(),
+        contrib: FileDayContrib {
+            nanos: cost_nanos(model, usage, Some(&day_iso)).unwrap_or(0),
+            input: usage.processed_input_tokens(),
+            output: usage.processed_output_tokens(),
+        },
+    }
+}
+
+/// Adds a stored contribution back to an aggregate rebuilt without its file.
+fn add_file_contrib(target: &mut ProviderUsage, today: u32, days: &[(u32, FileDayContrib)]) {
+    for (day, contrib) in days {
+        target.add_month_nanos(contrib.nanos);
+        if *day == today {
+            target.add_today_nanos(contrib.nanos);
+        }
+        target.month_input_tokens = target.month_input_tokens.saturating_add(contrib.input);
+        target.month_output_tokens = target.month_output_tokens.saturating_add(contrib.output);
+    }
+}
+
 /// Removes a source file's recorded contribution from the aggregate: each
 /// contributed day's nanos (month scope, plus today scope when the day is
 /// still today) and its month token counters.
@@ -4267,7 +4394,11 @@ mod tests {
         };
 
         // A checkpoint without the field (0) or from any other revision was
-        // priced by a different table: drop the totals and replay the month.
+        // priced by a different table: drop the totals and replay the month
+        // from the log, which is still on disk.
+        let log = root.join("claude").join("projects/p/session.jsonl");
+        fs::create_dir_all(log.parent().expect("log folder")).expect("log folder");
+        fs::write(&log, "{}\n").expect("log");
         for other in [0, PRICING_REVISION + 1] {
             let mut collector =
                 UsageCollector::with_dirs(root.join("claude"), root.join("codex"), false);
@@ -4295,6 +4426,7 @@ mod tests {
         assert!(!collector.catch_up);
         assert_eq!(collector.snapshot.claude.month_cost_nanos, 147_470_000_000);
         assert_eq!(collector.file_checkpoint.len(), 1);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -8484,7 +8616,7 @@ mod tests {
     }
 
     #[test]
-    fn component_store_restart_rename_keeps_per_file_dedupe_scope() {
+    fn component_store_restart_rename_counts_a_copied_request_once() {
         let root = std::env::temp_dir().join(format!(
             "run-dog-jsonl-dedupe-{}-{}",
             std::process::id(),
@@ -8510,9 +8642,268 @@ mod tests {
         assert_eq!(tick_idle(&mut restored), UsageTick::Idle);
         let cents = restored.snapshot().claude.month_cents;
         let _ = fs::remove_dir_all(&root);
-        // The renamed archive and recreated path are separate source files;
-        // otak-usage retains a dedupe window per file, not globally per ID.
-        assert_eq!(cents, 1_000);
+        // The renamed archive and the recreated path hold the same request.
+        assert_eq!(cents, 500);
+    }
+
+    #[test]
+    fn component_claude_request_copied_into_other_transcripts_counts_once() {
+        let root = std::env::temp_dir().join(format!(
+            "run-dog-claude-fork-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let store_root = root.join("store");
+        let session = claude_session(&root);
+        let stamp = current_stamp();
+        let lines = |ids: std::ops::Range<u32>| {
+            ids.map(|id| format!("{}\n", claude_usage_line(&format!("m{id}"), &stamp)))
+                .collect::<String>()
+        };
+        // Longer than the 512 keys a transcript used to remember.
+        fs::write(&session, lines(0..600)).expect("session");
+        // A resumed session starts with a copy of the earlier transcript.
+        fs::write(session.with_file_name("fork.jsonl"), lines(0..601)).expect("fork");
+        let mut first = new_persisted_collector(&root, store_root.clone());
+        assert_eq!(tick_idle(&mut first), UsageTick::Idle);
+        assert_eq!(first.snapshot().claude.month_cents, 601 * 500);
+        assert_eq!(first.snapshot().claude.today_cents, 601 * 500);
+        assert_eq!(first.snapshot().claude.month_input_tokens, 601 * 1_000_000);
+
+        fs::write(session.with_file_name("late.jsonl"), lines(0..602)).expect("late fork");
+        let mut restored = new_persisted_collector(&root, store_root);
+        assert!(!restored.catch_up, "the stored totals are still valid");
+        assert_eq!(tick_idle(&mut restored), UsageTick::Idle);
+        assert_eq!(restored.snapshot().claude.month_cents, 602 * 500);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn component_the_latest_revision_of_a_forked_request_counts_whichever_log_has_it() {
+        let stamp = current_stamp();
+        let line = |id: &str, output: u32| {
+            claude_usage_line(id, &stamp).replace(
+                r#""output_tokens":0"#,
+                &format!(r#""output_tokens":{output}"#),
+            ) + "\n"
+        };
+        let totals = |collector: &UsageCollector| {
+            let claude = collector.snapshot().claude;
+            (
+                claude.month_cost_nanos,
+                claude.today_cost_nanos,
+                claude.month_input_tokens,
+                claude.month_output_tokens,
+            )
+        };
+        // Every total has to equal the shares it is made of.
+        let shares = |collector: &UsageCollector| {
+            let state = collector.build_state(super::day_window(unix_now_ms()));
+            let mut sum = (0, 0, 0);
+            for (_, share) in state.cursors.iter().flat_map(|cursor| &cursor.contrib_days) {
+                sum = (
+                    sum.0 + share.nanos,
+                    sum.1 + share.input,
+                    sum.2 + share.output,
+                );
+            }
+            sum
+        };
+        // Forked while "r" was still streaming: only one log got its end.
+        let (partial, complete) = (line("r", 3), line("r", 6_000));
+        let mut expected = None;
+        for order in [[0, 1, 2], [1, 0, 2], [1, 2, 0]] {
+            let root = std::env::temp_dir().join(format!(
+                "run-dog-claude-revision-{}-{}-{}",
+                order[0],
+                std::process::id(),
+                unix_now_ms()
+            ));
+            let store_root = root.join("store");
+            let session = claude_session(&root);
+            let logs = [
+                line("before", 0) + &complete,
+                line("before", 0) + &partial,
+                line("before", 0) + &partial + &line("after", 0),
+            ];
+            let path = |log: usize| session.with_file_name(format!("log{log}.jsonl"));
+            let mut collector = new_persisted_collector(&root, store_root.clone());
+            for log in order {
+                fs::write(path(log), &logs[log]).expect("log");
+                collector.dirs.clear();
+                collector.last_discover_ms = 0;
+                assert_eq!(tick_idle(&mut collector), UsageTick::Idle);
+            }
+            let live = totals(&collector);
+            assert_eq!((live.2, live.3), (3_000_000, 6_000), "order {order:?}");
+            assert_eq!(live.0, live.1, "order {order:?}");
+            assert_eq!(live, *expected.get_or_insert(live), "order {order:?}");
+            assert_eq!(
+                shares(&collector),
+                (live.0, live.2, live.3),
+                "order {order:?}"
+            );
+
+            // A log that lost the request to another one can still be replayed.
+            let rewritten = line("before", 0) + &line("r", 4);
+            fs::write(path(1), rewritten).expect("rewrite");
+            collector.test_force_restat();
+            assert_eq!(tick_idle(&mut collector), UsageTick::Idle);
+            assert_eq!(totals(&collector), live, "order {order:?}");
+            collector.persist_checkpoint_if_needed(super::day_window(unix_now_ms()));
+
+            // The end of the stream reaches a log only after a restart. The log
+            // that counted the request may be gone by then.
+            let deleted = order[0] == 0;
+            if deleted {
+                fs::remove_file(path(0)).expect("delete the owner");
+            }
+            fs::write(path(3), line("before", 0) + &line("r", 7_000)).expect("late end");
+            let mut restored = new_persisted_collector(&root, store_root);
+            let _ = tick_idle(&mut restored);
+            assert_eq!(restored.snapshot().claude.month_output_tokens, 7_000);
+            let late = totals(&restored);
+            assert_eq!(
+                shares(&restored),
+                (late.0, late.2, late.3),
+                "order {order:?}"
+            );
+
+            // Logs that went cold long ago still agree after a full rescan.
+            for log in usize::from(deleted)..4 {
+                fs::File::options()
+                    .write(true)
+                    .open(path(log))
+                    .and_then(|file| {
+                        file.set_modified(
+                            std::time::SystemTime::now()
+                                - std::time::Duration::from_secs(2 * 60 * 60),
+                        )
+                    })
+                    .expect("cold log");
+            }
+            restored.rescan_current_month();
+            assert_eq!(tick_idle(&mut restored), UsageTick::Idle);
+            assert_eq!(totals(&restored), late, "order {order:?}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn component_rewritten_transcript_counts_its_own_requests_again_once() {
+        let root = std::env::temp_dir().join(format!(
+            "run-dog-claude-rewrite-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let store_root = root.join("store");
+        let session = claude_session(&root);
+        let stamp = current_stamp();
+        let line = |id: &str| format!("{}\n", claude_usage_line(id, &stamp));
+        fs::write(&session, line("a") + &line("b") + &line("c")).expect("session");
+        let mut collector = new_persisted_collector(&root, store_root.clone());
+        assert_eq!(tick_idle(&mut collector), UsageTick::Idle);
+        assert_eq!(collector.snapshot().claude.month_cents, 1_500);
+
+        // Rewritten while running: "c" is gone, "a" and "b" remain.
+        fs::write(&session, line("a") + &line("b")).expect("rewrite");
+        collector.test_force_restat();
+        assert_eq!(tick_idle(&mut collector), UsageTick::Idle);
+        assert_eq!(collector.snapshot().claude.month_cents, 1_000);
+        collector.persist_checkpoint_if_needed(super::day_window(unix_now_ms()));
+
+        // Rewritten while RunDog was closed: only "a" remains.
+        fs::write(&session, line("a")).expect("rewrite while closed");
+        let mut restored = new_persisted_collector(&root, store_root);
+        assert_eq!(tick_idle(&mut restored), UsageTick::Idle);
+        assert_eq!(restored.snapshot().claude.month_cents, 500);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn component_accounting_rescan_keeps_the_share_of_deleted_logs() {
+        let root = std::env::temp_dir().join(format!(
+            "run-dog-deleted-share-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let stamp = current_stamp();
+        let line = |id: &str| format!("{}\n", claude_usage_line(id, &stamp));
+        let codex_gone = write_codex_session(
+            &root,
+            "gone.jsonl",
+            &[token_count_line(&stamp, 100, 0, 10, 100, 0, 10)],
+        );
+        write_codex_session(
+            &root,
+            "kept.jsonl",
+            &[token_count_line(&stamp, 50, 0, 5, 50, 0, 5)],
+        );
+        let claude_gone = claude_session(&root);
+        fs::write(&claude_gone, line("a") + &line("b")).expect("session");
+        let mut collector = new_claude_collector(&root);
+        assert_eq!(tick_idle(&mut collector), UsageTick::Idle);
+        let counted = collector.snapshot();
+        assert_eq!(counted.codex.month_input_tokens, 150);
+        assert_eq!(counted.claude.month_cents, 1_000);
+
+        let window = super::day_window(unix_now_ms());
+        let stored = collector.build_state(window);
+        let parked = root.join("parked");
+        fs::rename(&codex_gone, &parked).expect("delete the Codex log");
+        fs::remove_file(&claude_gone).expect("delete the Claude log");
+        // A fork of the deleted transcript is still there, with one new request.
+        let fork = claude_gone.with_file_name("fork.jsonl");
+        fs::write(&fork, line("a") + &line("b") + &line("c")).expect("fork");
+
+        let mut repriced = stored.clone();
+        repriced.pricing_revision = PRICING_REVISION - 1;
+        let mut previous_schema = stored.clone();
+        previous_schema.schema_version = crate::core::USAGE_STATE_SCHEMA_VERSION - 1;
+        for (case, state) in [("pricing", repriced), ("schema", previous_schema)] {
+            let mut restored = new_claude_collector(&root);
+            restored.apply_state(window, state);
+            assert!(restored.catch_up, "{case}: files on disk are replayed");
+            assert_eq!(tick_idle(&mut restored), UsageTick::Idle);
+            let usage = restored.snapshot();
+            assert_eq!(usage.codex.month_input_tokens, 150, "{case}");
+            assert_eq!(usage.codex.month_output_tokens, 15, "{case}");
+            assert_eq!(
+                usage.codex.month_cost_nanos, counted.codex.month_cost_nanos,
+                "{case}"
+            );
+            assert_eq!(
+                usage.codex.today_cost_nanos, counted.codex.today_cost_nanos,
+                "{case}"
+            );
+            assert_eq!(usage.claude.month_cents, 1_500, "{case}");
+            assert_eq!(usage.claude.today_cents, 1_500, "{case}");
+
+            // The kept share survives the next restart, and a log that comes
+            // back continues from its cursor instead of counting again.
+            let next = restored.build_state(window);
+            fs::copy(&parked, &codex_gone).expect("restore the Codex log");
+            let mut restarted = new_claude_collector(&root);
+            restarted.apply_state(window, next);
+            // The deleted transcript is looked for again until its retries end.
+            let start = unix_now_ms();
+            let settled = (0..16).any(|second| {
+                restarted.tick_at(ptr::null_mut(), start + second * 1_000) == UsageTick::Idle
+            });
+            assert!(settled, "{case}");
+            assert_eq!(restarted.snapshot().codex.month_input_tokens, 150, "{case}");
+            assert_eq!(restarted.snapshot().claude.month_cents, 1_500, "{case}");
+            fs::remove_file(&codex_gone).expect("delete it again");
+        }
+
+        // The menu command rebuilds from the logs on disk only.
+        let mut rescanned = new_claude_collector(&root);
+        rescanned.apply_state(window, stored);
+        rescanned.rescan_current_month();
+        assert_eq!(tick_idle(&mut rescanned), UsageTick::Idle);
+        assert_eq!(rescanned.snapshot().codex.month_input_tokens, 50);
+        assert_eq!(rescanned.snapshot().claude.month_cents, 1_500);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

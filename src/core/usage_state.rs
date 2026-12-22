@@ -3,20 +3,21 @@
 //! This is not the Registry `UsageCheckpoint` text. Extra positional columns
 //! from experimental reader/Codex patches are rejected, not merged in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     display_cents, hex_decode, ClaudePendingUsage, FileCheckpointKey, ProviderUsage, TokenUsage,
     UsageCheckpoint, UsageDedupeKey, UsageSnapshot, NANOS_PER_CENT, PENDING_CAP_CLAUDE,
-    SEEN_CAP_CLAUDE, SEEN_CAP_CODEX,
+    SEEN_CAP_CODEX,
 };
 
 const USAGE_STATE_HEADER_V1: &str = "rundog-usage-state-1";
 pub const USAGE_STATE_HEADER: &str = "rundog-usage-state-2";
 // Version 7 adds per-file cost contributions. States written without them
 // rebuild once so a rewritten transcript can swap its contribution instead
-// of double counting.
-pub const USAGE_STATE_SCHEMA_VERSION: u32 = 7;
+// of double counting. Version 8 counts a Claude request once across files and
+// keeps all of its keys; older totals can contain copies and rebuild once.
+pub const USAGE_STATE_SCHEMA_VERSION: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CursorKind {
@@ -46,7 +47,8 @@ pub struct UsageCursor {
     pub prefix: Option<u64>,
     /// Last Codex `turn_context` model. Named line, not a `file=` column.
     pub last_model: Option<String>,
-    /// Bounded, ordered event fingerprints for this source file.
+    /// Ordered event fingerprints for this source file: the latest few for
+    /// Codex, every request this file counted this month for Claude.
     pub seen_keys: Vec<UsageDedupeKey>,
     /// The trailing Claude events still eligible for usage superseding.
     pub claude_pending: Vec<ClaudePendingUsage>,
@@ -429,11 +431,7 @@ impl UsageState {
             } else if let Some(value) = line.strip_prefix("seen=") {
                 let (kind, logical_id, key) = parse_seen_line(value)?;
                 let keys = seen_keys.entry((kind, logical_id)).or_default();
-                let cap = match kind {
-                    CursorKind::Claude => SEEN_CAP_CLAUDE,
-                    CursorKind::Codex => SEEN_CAP_CODEX,
-                };
-                if keys.contains(&key) || keys.len() >= cap {
+                if kind == CursorKind::Codex && keys.len() >= SEEN_CAP_CODEX {
                     return None;
                 }
                 keys.push(key);
@@ -498,6 +496,10 @@ impl UsageState {
         for cursor in &mut cursors {
             let identity = (cursor.kind, cursor.logical_id.clone());
             cursor.seen_keys = seen_keys.remove(&identity).unwrap_or_default();
+            let unique: HashSet<_> = cursor.seen_keys.iter().collect();
+            if unique.len() != cursor.seen_keys.len() {
+                return None;
+            }
             cursor.claude_pending = pending_by_cursor.remove(&identity).unwrap_or_default();
             cursor.contrib_days = contrib_days.remove(&identity).unwrap_or_default();
             cursor.contrib_days.sort_unstable_by_key(|(day, _)| *day);

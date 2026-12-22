@@ -348,7 +348,7 @@ proptest! {
             let key = UsageDedupeKey::new(value, 20_260_901);
             let was_new = !window.contains(key);
             if was_new {
-                window.remember(key, None, 32);
+                window.remember(key, None, Some(32));
             }
             if window.contains(key) {
                 prop_assert!(was_new || window.seen_keys().contains(&key));
