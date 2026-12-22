@@ -585,9 +585,9 @@ fn entry_prompt_tier(
 /// table and its dated revisions to this value; a matching-rule change is not
 /// covered by the pin and needs the bump by hand. Real revisions start at 1;
 /// a checkpoint without the field reads as 0.
-pub const PRICING_REVISION: u32 = 3;
+pub const PRICING_REVISION: u32 = 4;
 
-fn pricing_table() -> [ModelPricing; 75] {
+fn pricing_table() -> [ModelPricing; 80] {
     [
         entry_cache_read("claude-fable-5-2-fast", 16.0, 0.4, 80.0),
         entry_cache_read("claude-mythos-5-2-fast", 16.0, 0.4, 80.0),
@@ -595,6 +595,10 @@ fn pricing_table() -> [ModelPricing; 75] {
         entry_cache_read("claude-mythos-5-2", 8.0, 0.2, 40.0),
         entry_cache_read("claude-fable-5-1", 10.0, 0.25, 50.0),
         entry_cache_read("claude-mythos-5-1", 10.0, 0.25, 50.0),
+        entry_cache_read("claude-opus-5-6-fast", 8.0, 0.4, 40.0),
+        entry_cache_read("claude-opus-5.6-fast", 8.0, 0.4, 40.0),
+        entry_cache_read("claude-opus-5-6", 4.0, 0.2, 20.0),
+        entry_cache_read("claude-opus-5.6", 4.0, 0.2, 20.0),
         entry_cache_read("claude-opus-5-5-fast", 8.0, 0.4, 40.0),
         entry_cache_read("claude-opus-5.5-fast", 8.0, 0.4, 40.0),
         entry_cache_read("claude-opus-5-5", 4.0, 0.2, 20.0),
@@ -612,6 +616,7 @@ fn pricing_table() -> [ModelPricing; 75] {
         entry("claude-opus-4-8-fast", 10.0, 50.0),
         entry("claude-opus-4-7-fast", 30.0, 150.0),
         entry("claude-opus-4-6-fast", 30.0, 150.0),
+        entry_cache_read("claude-sonnet-5-6", 2.0, 0.1, 10.0),
         entry_cache_read("claude-sonnet-5-5", 2.0, 0.1, 10.0),
         entry("claude-sonnet-5", 2.0, 10.0),
         entry("claude-sonnet-4-6", 3.0, 15.0),
@@ -1273,6 +1278,48 @@ mod tests {
     }
 
     #[test]
+    fn component_opus_56_and_sonnet_56_match_published_rates() {
+        let standard = TokenUsage {
+            input: 1_000_000,
+            output: 1_000_000,
+            ..TokenUsage::default()
+        };
+        let cache_hits = TokenUsage {
+            cache_read: 1_000_000,
+            ..TokenUsage::default()
+        };
+        let cache_write = TokenUsage {
+            cache_write_5m: 1_000_000,
+            cache_write_1h: 1_000_000,
+            ..TokenUsage::default()
+        };
+        // (model, input + output, cache read, 5m + 1h cache writes) in cents.
+        for (model, tokens, read, write) in [
+            // $4 / $20, cache read $0.20 (0.05x), cache writes $5 / $8.
+            ("claude-opus-5-6", 2_400, 20, 1_300),
+            ("claude-opus-5.6", 2_400, 20, 1_300),
+            ("claude-opus-5-6[1m]", 2_400, 20, 1_300),
+            ("claude-opus-5-6-20261215", 2_400, 20, 1_300),
+            // Fast mode: $8 / $40, and the cache multipliers stack.
+            ("claude-opus-5-6-fast", 4_800, 40, 2_600),
+            ("claude-opus-5.6-fast", 4_800, 40, 2_600),
+            ("claude-opus-5-6-20261215-fast", 4_800, 40, 2_600),
+            // $2 / $10, cache read $0.10 (0.05x), cache writes $2.50 / $4.
+            ("claude-sonnet-5-6", 1_200, 10, 650),
+            ("claude-sonnet-5-6-20261215", 1_200, 10, 650),
+        ] {
+            assert_eq!(cost_cents(model, standard, None), Some(tokens), "{model}");
+            assert_eq!(cost_cents(model, cache_hits, None), Some(read), "{model}");
+            assert_eq!(cost_cents(model, cache_write, None), Some(write), "{model}");
+            assert!(!is_long_context_request(model, 2_000_000), "{model}");
+        }
+        // Opus 5 and Sonnet 5 keep their own rates.
+        assert_eq!(cost_cents("claude-opus-5", standard, None), Some(3_000));
+        assert_eq!(cost_cents("claude-opus-5", cache_hits, None), Some(50));
+        assert_eq!(cost_cents("claude-sonnet-5", cache_hits, None), Some(20));
+    }
+
+    #[test]
     fn component_dated_model_id_never_matches_a_key_that_splits_its_number() {
         let standard = TokenUsage {
             input: 1_000_000,
@@ -1459,7 +1506,7 @@ mod tests {
         }
         assert_eq!(
             (PRICING_REVISION, hash),
-            (3, 0xdecc_5ba7_3e2f_c260_u64),
+            (4, 0xf91d_5900_e645_f340_u64),
             "price table changed: bump PRICING_REVISION (rebuilds persisted totals), then this pin"
         );
     }

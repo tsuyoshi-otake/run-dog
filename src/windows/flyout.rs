@@ -4,7 +4,7 @@
 //! popup instead. All GDI objects live only for one paint.
 
 use std::{
-    fs,
+    fs, io,
     mem::size_of,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -41,10 +41,11 @@ use windows_sys::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
                 GetSystemMetrics, GetWindowLongPtrW, IsWindow, IsWindowVisible, KillTimer,
                 RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-                CS_DROPSHADOW, GWLP_USERDATA, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-                SW_SHOWNOACTIVATE, WM_DESTROY, WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSW,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                CS_DROPSHADOW, GWLP_USERDATA, HWND_TOPMOST, SET_WINDOW_POS_FLAGS,
+                SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+                SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY,
+                WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -108,7 +109,7 @@ impl HoverFlyout {
     pub fn set_state(&mut self, icon: &TrayIcon) {
         self.state = Some(icon.clone());
         if self.is_visible() {
-            self.place_near_icon();
+            self.place_near_icon(0);
             if !self.hwnd.is_null() {
                 let _ = unsafe { InvalidateRect(self.hwnd, ptr::null(), 1) };
             }
@@ -125,7 +126,7 @@ impl HoverFlyout {
             }
         }
         self.start_disk_scan();
-        self.place_near_icon();
+        self.place_near_icon(SWP_SHOWWINDOW);
         let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
         let _ = unsafe { InvalidateRect(self.hwnd, ptr::null(), 1) };
     }
@@ -177,11 +178,15 @@ impl HoverFlyout {
         }
         self.disk_scan = None;
         let _ = unsafe { KillTimer(self.hwnd, DISK_TIMER_ID) };
-        self.place_near_icon();
+        // The scan outlives the hover that started it. Repaint only: the card
+        // may be hidden by now, and disk totals never change its size.
         let _ = unsafe { InvalidateRect(self.hwnd, ptr::null(), 1) };
     }
 
-    fn place_near_icon(&mut self) {
+    /// Moves and sizes the card. Only [`Self::show_near_icon`] passes
+    /// `SWP_SHOWWINDOW`: a refresh must never make a hidden card visible,
+    /// because no hover timer would be running to hide it again (#129).
+    fn place_near_icon(&mut self, visibility: SET_WINDOW_POS_FLAGS) {
         if self.hwnd.is_null() {
             return;
         }
@@ -198,7 +203,7 @@ impl HoverFlyout {
                 y,
                 width,
                 height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | visibility,
             )
         };
         apply_rounded_chrome(self.hwnd, width, height, dpi);
@@ -230,6 +235,11 @@ impl HoverFlyout {
         self.state = None;
         self.pinned = false;
         self.disk_scan = None;
+    }
+
+    #[must_use]
+    pub fn is_window(&self, window: HWND) -> bool {
+        !self.hwnd.is_null() && self.hwnd == window
     }
 
     #[must_use]
@@ -1225,7 +1235,9 @@ fn format_provider_disk(bytes: Option<u64>, scanning: bool) -> String {
 }
 
 // Metadata only; directory links and junctions are excluded to avoid cycles and
-// counting files outside the selected provider root.
+// counting files outside the selected provider root. Agents create and delete
+// files while this runs, so an entry that vanishes mid-scan counts as absent
+// (#129). A missing root or any other error still reports no total.
 fn directory_bytes(root: &Path) -> Option<u64> {
     let metadata = fs::symlink_metadata(root).ok()?;
     if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
@@ -1234,21 +1246,57 @@ fn directory_bytes(root: &Path) -> Option<u64> {
     let mut total = 0_u64;
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        let entries = fs::read_dir(dir).ok()?;
-        for entry in entries {
-            let entry = entry.ok()?;
-            let metadata = fs::symlink_metadata(entry.path()).ok()?;
+        let paths = match unless_vanished(|| child_paths(&dir)).ok()? {
+            Some(paths) => paths,
+            None if dir == root => return None,
+            None => continue,
+        };
+        for path in paths {
+            let Some(metadata) = unless_vanished(|| fs::symlink_metadata(&path)).ok()? else {
+                continue;
+            };
             if metadata.file_attributes() & 0x400 != 0 {
                 continue;
             }
             if metadata.is_dir() {
-                pending.push(entry.path());
+                pending.push(path);
             } else if metadata.is_file() {
                 total = total.saturating_add(metadata.len());
             }
         }
     }
     Some(total)
+}
+
+fn child_paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect()
+}
+
+/// `Ok(None)` for a path that no longer exists.
+///
+/// Windows answers ERROR_ACCESS_DENIED, not "not found", while a deletion is
+/// still pending. A short bounded retry on the scan thread tells that apart
+/// from a path that really cannot be read, which stays an error.
+fn unless_vanished<T>(read: impl Fn() -> io::Result<T>) -> io::Result<Option<T>> {
+    const PENDING_DELETE_RETRIES: u32 = 5;
+    const PENDING_DELETE_WAIT: Duration = Duration::from_millis(10);
+    let mut retries = 0;
+    loop {
+        match read() {
+            Ok(value) => return Ok(Some(value)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && retries < PENDING_DELETE_RETRIES =>
+            {
+                retries += 1;
+                thread::sleep(PENDING_DELETE_WAIT);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn format_today_usage(usage: ProviderUsage) -> String {
@@ -2005,6 +2053,110 @@ mod tests {
             "Local files: 1.0 KB"
         );
         assert_eq!(format_provider_disk(None, true), "Local files: Scanning...");
+    }
+
+    #[test]
+    fn component_finished_disk_scan_never_reopens_a_hidden_card() {
+        use super::HoverFlyout;
+        use std::{sync::mpsc, time::Instant};
+
+        fn finish_scan(flyout: &mut HoverFlyout, bytes: u64) {
+            let (sender, receiver) = mpsc::channel();
+            sender.send([Some(bytes), None]).unwrap();
+            flyout.disk_scan = Some(receiver);
+            flyout.poll_disk_scan();
+        }
+
+        let mut flyout = HoverFlyout::new();
+        // A fresh timestamp keeps the test from scanning the real home folders.
+        flyout.disk_scanned_at = Some(Instant::now());
+        flyout.show_near_icon(std::ptr::null_mut());
+        assert!(flyout.is_visible(), "a hover shows the card");
+        assert!(flyout.is_window(flyout.hwnd));
+        assert!(!flyout.is_window(std::ptr::null_mut()));
+
+        finish_scan(&mut flyout, 1);
+        assert!(flyout.is_visible(), "a scan leaves an open card open");
+
+        flyout.hide_unless_pinned();
+        finish_scan(&mut flyout, 2);
+        assert!(!flyout.is_visible(), "a scan must not reopen a hidden card");
+        assert_eq!(flyout.disk_bytes, [Some(2), None]);
+
+        flyout.show_near_icon(std::ptr::null_mut());
+        assert!(flyout.is_visible(), "the next hover shows the card again");
+    }
+
+    #[test]
+    fn component_unless_vanished_separates_pending_deletes_from_real_errors() {
+        use super::unless_vanished;
+        use std::{
+            cell::Cell,
+            io::{Error, ErrorKind},
+        };
+
+        let calls = Cell::new(0);
+        let answer = |results: &[Result<u8, ErrorKind>]| {
+            calls.set(0);
+            unless_vanished(|| {
+                let index = calls.replace(calls.get() + 1);
+                results[index.min(results.len() - 1)].map_err(Error::from)
+            })
+            .map_err(|error| error.kind())
+        };
+
+        assert_eq!(answer(&[Ok(7)]), Ok(Some(7)));
+        assert_eq!(answer(&[Err(ErrorKind::NotFound)]), Ok(None));
+        let denied = Err(ErrorKind::PermissionDenied);
+        assert_eq!(answer(&[denied, Err(ErrorKind::NotFound)]), Ok(None));
+        assert_eq!(answer(&[denied, Ok(7)]), Ok(Some(7)));
+        // An unreadable path stays an error after a bounded number of reads.
+        assert_eq!(answer(&[denied]), Err(ErrorKind::PermissionDenied));
+        assert_eq!(calls.get(), 6);
+        assert_eq!(
+            answer(&[Err(ErrorKind::InvalidData)]),
+            Err(ErrorKind::InvalidData)
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn component_disk_total_survives_files_deleted_during_the_scan() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const KEPT: u64 = 300;
+        const CHURNED: u64 = 20;
+        let root = std::env::temp_dir().join(format!("run-dog-churn-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..KEPT {
+            std::fs::write(root.join(format!("keep-{index}")), b"x").unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        let totals = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    for index in 0..CHURNED {
+                        let nested = root.join(format!("zz-{index}"));
+                        let _ = std::fs::create_dir(&nested);
+                        let _ = std::fs::write(nested.join("file"), b"x");
+                        let _ = std::fs::write(root.join(format!("zz-file-{index}")), b"x");
+                    }
+                    for index in 0..CHURNED {
+                        let _ = std::fs::remove_dir_all(root.join(format!("zz-{index}")));
+                        let _ = std::fs::remove_file(root.join(format!("zz-file-{index}")));
+                    }
+                }
+            });
+            let totals: Vec<_> = (0..40).map(|_| super::directory_bytes(&root)).collect();
+            stop.store(true, Ordering::Relaxed);
+            totals
+        });
+        let _ = std::fs::remove_dir_all(&root);
+
+        for total in totals {
+            let total = total.expect("a vanished entry must not discard the total");
+            assert!((KEPT..=KEPT + CHURNED * 2).contains(&total), "{total}");
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
+    System::Threading::GetCurrentThreadId,
     UI::{
         Shell::{
             Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
@@ -14,10 +15,12 @@ use windows_sys::Win32::{
             NOTIFYICON_VERSION_4,
         },
         WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, KillTimer, PostMessageW,
-            SetForegroundWindow, SetTimer, TrackPopupMenu, HICON, HMENU, MF_CHECKED, MF_GRAYED,
-            MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_RIGHTBUTTON, WM_CONTEXTMENU,
-            WM_MOUSEMOVE, WM_NULL,
+            AppendMenuW, CreatePopupMenu, DestroyMenu, FindWindowW, GetCursorInfo, GetCursorPos,
+            GetGUIThreadInfo, GetWindowThreadProcessId, KillTimer, PostMessageW,
+            SetForegroundWindow, SetTimer, TrackPopupMenu, WindowFromPoint, CURSORINFO,
+            CURSOR_SHOWING, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, HICON, HMENU,
+            MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+            TPM_RIGHTBUTTON, WM_CONTEXTMENU, WM_MOUSEMOVE, WM_NULL,
         },
     },
 };
@@ -64,6 +67,31 @@ fn hover_action(inside: bool, pinned: bool, visible: bool, elapsed_ms: u128) -> 
 
 fn point_in_rect(point: POINT, rect: RECT) -> bool {
     point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+}
+
+fn window_process(window: HWND) -> Option<u32> {
+    let mut process = 0;
+    let thread = unsafe { GetWindowThreadProcessId(window, &mut process) };
+    (thread != 0).then_some(process)
+}
+
+/// False while the cursor is hidden, or suppressed by touch or pen input.
+fn mouse_cursor_is_shown() -> bool {
+    let mut cursor = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetCursorInfo(&mut cursor) != 0 && cursor.flags == CURSOR_SHOWING }
+}
+
+/// True inside `TrackPopupMenu`, which keeps dispatching tray callbacks.
+fn own_menu_is_open() -> bool {
+    let mut thread = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let known = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut thread) } != 0;
+    known && thread.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE) != 0
 }
 
 pub const COMMAND_THEME_SYSTEM: u32 = 1_001;
@@ -463,32 +491,52 @@ impl TrayAdapter {
 
     pub fn handle_hover(&mut self, notification: u32) {
         if Self::is_popup_close_notification(notification) {
-            self.stop_hover_timer();
-            self.flyout.hide_unless_pinned();
-            if !self.flyout.is_pinned() {
-                super::process::trim_working_set();
-            }
+            self.end_hover();
             return;
         }
-        if Self::is_popup_open_notification(notification) && self.last_icon.is_some() {
+        let opens = Self::is_popup_open_notification(notification);
+        if !(opens || notification == WM_MOUSEMOVE && self.hover_started.is_none())
+            || self.last_icon.is_none()
+            || self.flyout.is_pinned()
+            || !self.icon_is_hovered()
+        {
+            return;
+        }
+        let started = self.hover_started.unwrap_or_else(Instant::now);
+        if opens {
             self.flyout.show_near_icon(self.hwnd);
         }
-        if (notification == WM_MOUSEMOVE || Self::is_popup_open_notification(notification))
-            && self.last_icon.is_some()
-            && !self.flyout.is_pinned()
-            && self.hover_started.is_none()
-            && unsafe { SetTimer(self.hwnd, HOVER_TIMER_ID, HOVER_POLL_MS, None) } != 0
-        {
-            self.hover_started = Some(Instant::now());
-        }
+        self.keep_hover_timer(started);
     }
 
     /// 22H2 can emit only WM_MOUSEMOVE. Poll only while hovering so a missing
     /// NIN_POPUPCLOSE cannot leave the card visible or a timer running forever.
     pub fn on_hover_timer(&mut self) {
         let Some(started) = self.hover_started else {
+            self.end_hover();
             return;
         };
+        match hover_action(
+            self.icon_is_hovered(),
+            self.flyout.is_pinned(),
+            self.flyout.is_visible(),
+            started.elapsed().as_millis(),
+        ) {
+            HoverAction::Stop => self.end_hover(),
+            HoverAction::Wait => {}
+            HoverAction::Show => {
+                self.flyout.show_near_icon(self.hwnd);
+                self.keep_hover_timer(started);
+            }
+        }
+    }
+
+    /// Whether the mouse rests on the tray icon and the taskbar receives it.
+    ///
+    /// The position alone is not enough (#129): another window can cover the
+    /// icon, and touch or pen input, for example on a tablet used as a second
+    /// monitor, leaves the last mouse position behind.
+    fn icon_is_hovered(&self) -> bool {
         let ident = NOTIFYICONIDENTIFIER {
             cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
             hWnd: self.hwnd,
@@ -497,30 +545,46 @@ impl TrayAdapter {
         };
         let mut rect = RECT::default();
         let mut point = POINT::default();
-        let inside = unsafe { Shell_NotifyIconGetRect(&ident, &mut rect) } >= 0
+        !own_menu_is_open()
+            && mouse_cursor_is_shown()
+            && unsafe { Shell_NotifyIconGetRect(&ident, &mut rect) } >= 0
             && unsafe { GetCursorPos(&mut point) } != 0
-            && point_in_rect(point, rect);
-        match hover_action(
-            inside,
-            self.flyout.is_pinned(),
-            self.flyout.is_visible(),
-            started.elapsed().as_millis(),
-        ) {
-            HoverAction::Stop => {
-                self.stop_hover_timer();
-                let was_visible = self.flyout.is_visible();
-                self.flyout.hide_unless_pinned();
-                if was_visible && !self.flyout.is_pinned() {
-                    super::process::trim_working_set();
-                }
-            }
-            HoverAction::Wait => {}
-            HoverAction::Show => self.flyout.show_near_icon(self.hwnd),
+            && point_in_rect(point, rect)
+            && self.taskbar_receives_pointer(unsafe { WindowFromPoint(point) })
+    }
+
+    /// `under` is the window below the pointer. The card itself counts: on a
+    /// short screen it can reach over the icon, and hiding it would flicker.
+    fn taskbar_receives_pointer(&self, under: HWND) -> bool {
+        let taskbar = unsafe { FindWindowW(windows_sys::w!("Shell_TrayWnd"), ptr::null()) };
+        self.flyout.is_window(under)
+            || window_process(taskbar)
+                .is_some_and(|explorer| window_process(under) == Some(explorer))
+    }
+
+    /// Every unpinned card needs a running timer, because the timer is what
+    /// hides it. Call this after showing: the shell can deliver NIN_POPUPCLOSE,
+    /// which stops the timer, while the card is being placed.
+    fn keep_hover_timer(&mut self, started: Instant) {
+        if unsafe { SetTimer(self.hwnd, HOVER_TIMER_ID, HOVER_POLL_MS, None) } != 0 {
+            self.hover_started = Some(started);
+        } else {
+            self.end_hover();
+        }
+    }
+
+    fn end_hover(&mut self) {
+        self.stop_hover_timer();
+        let was_visible = self.flyout.is_visible();
+        self.flyout.hide_unless_pinned();
+        if was_visible && !self.flyout.is_pinned() {
+            super::process::trim_working_set();
         }
     }
 
     fn stop_hover_timer(&mut self) {
-        if self.hover_started.take().is_some() && !self.hwnd.is_null() {
+        self.hover_started = None;
+        if !self.hwnd.is_null() {
             let _ = unsafe { KillTimer(self.hwnd, HOVER_TIMER_ID) };
         }
     }
@@ -1092,6 +1156,76 @@ mod tests {
             crate::windows::usage::USAGE_TIMER_ID
         ]
         .contains(&super::HOVER_TIMER_ID));
+    }
+
+    #[test]
+    fn component_hover_tick_hides_a_card_that_lost_its_hover() {
+        use crate::windows::icons::IconFrames;
+
+        let mut tray = TrayAdapter::new(
+            IconFrames::load().unwrap(),
+            ThemePreference::System,
+            FpsLimit::Fps10,
+            false,
+            false,
+            TrayDisplayMode::Dog,
+        );
+        tray.flyout.show_near_icon(std::ptr::null_mut());
+        assert!(tray.flyout.is_visible());
+        assert!(tray.hover_started.is_none());
+
+        tray.on_hover_timer();
+        assert!(!tray.flyout.is_visible(), "nothing else would hide it");
+
+        tray.flyout.set_pinned(true);
+        tray.flyout.show_near_icon(std::ptr::null_mut());
+        tray.on_hover_timer();
+        assert!(tray.flyout.is_visible(), "a pinned card stays");
+    }
+
+    #[test]
+    fn component_hover_ends_when_another_window_covers_the_icon() {
+        use crate::windows::icons::IconFrames;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, FindWindowW, WS_POPUP,
+        };
+
+        let tray = TrayAdapter::new(
+            IconFrames::load().unwrap(),
+            ThemePreference::System,
+            FpsLimit::Fps10,
+            false,
+            false,
+            TrayDisplayMode::Dog,
+        );
+        let other_app = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!other_app.is_null());
+        assert!(!tray.taskbar_receives_pointer(other_app));
+        assert!(!tray.taskbar_receives_pointer(std::ptr::null_mut()));
+        let _ = unsafe { DestroyWindow(other_app) };
+
+        // A session without Explorer has no taskbar to compare with.
+        let taskbar = unsafe { FindWindowW(windows_sys::w!("Shell_TrayWnd"), std::ptr::null()) };
+        assert_eq!(
+            tray.taskbar_receives_pointer(taskbar),
+            super::window_process(taskbar).is_some()
+        );
+        assert!(!super::own_menu_is_open());
     }
 
     #[test]
