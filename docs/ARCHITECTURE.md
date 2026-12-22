@@ -76,6 +76,17 @@ to continue. A resumed retired session is parsed again to rebuild its Codex
 cumulative baseline; only events in the requested month contribute to that month.
 Claude deduplication keys are retained only for the requested month.
 
+A Claude request counts once per month across all transcripts, because a resumed
+or forked session starts with a copy of the earlier one. One transcript owns each
+counted request. A copy in another transcript is skipped, unless it is a later
+revision (more tokens, after a fork in the middle of a stream): then that
+transcript takes the request over. A transcript replayed from its start releases
+its own requests first. Codex events are unique per file.
+
+A change to the price table or to the counting rules replays the month from the
+logs on disk. The stored share of a log that no longer exists is kept, at the
+rates it was counted at. The menu command that rescans the month keeps nothing.
+
 ## Updates
 
 Public GitHub Releases only. SHA-256 sidecar is required before Inno

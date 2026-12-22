@@ -54,8 +54,8 @@ pub use usage_checkpoint::{
 };
 pub use usage_dedupe::{
     claude_anonymous_dedupe_digest, claude_dedupe_digest, codex_dedupe_digest, hex_decode,
-    ClaudePendingUsage, FileDedupeWindow, UsageDedupeKey, PENDING_CAP_CLAUDE, PENDING_RETENTION_MS,
-    SEEN_CAP_CLAUDE, SEEN_CAP_CODEX,
+    ClaudePendingUsage, CountedRequests, CountedShare, FileDedupeWindow, UsageDedupeKey,
+    PENDING_CAP_CLAUDE, PENDING_RETENTION_MS, SEEN_CAP_CODEX,
 };
 pub use usage_diagnostics::{
     fetch_result_code, persist_result_code, persist_result_detail, rebuild_reason_code,

@@ -403,8 +403,11 @@ function Invoke-Uninstall([string]$Label) {
 function Assert-Uninstalled {
     # $script:otherProductCreated says whether another product shares the
     # legacy parents; without one, uninstall must remove them as empty.
+    # Uninstall deletes the app folder first and the empty legacy parent last.
+    $removed = @($script:appDir)
+    if (-not $script:otherProductCreated) { $removed += $script:legacyParent }
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
-    while ((Test-Path -LiteralPath $script:appDir) -and [DateTime]::UtcNow -lt $deadline) {
+    while (($removed | Where-Object { Test-Path -LiteralPath $_ }) -and [DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 500
     }
     foreach ($path in @($script:appDir, $script:ownedData, $script:legacyData,
