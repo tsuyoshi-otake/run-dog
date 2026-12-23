@@ -1491,26 +1491,35 @@ impl UsageCollector {
             .insert(dir.to_path_buf(), DirListing { mtime_ms, dirs });
     }
 
+    /// Queues the folders that changed since they were listed, at any depth. A
+    /// new file changes the time of its own folder only, so an unchanged folder
+    /// is not listed again but the known folders below it are still checked.
     fn queue_discovered_dirs(&mut self, dirs: &[PathBuf], now_ms: u64) {
         let mut recent = Vec::new();
         let mut queued: HashSet<PathBuf> = self.discover.iter().cloned().collect();
-        for dir in dirs {
-            let mtime = path_mtime_ms(dir).unwrap_or(0);
-            if self
-                .dirs
-                .get(dir)
-                .is_some_and(|known| known.mtime_ms == mtime)
-            {
-                continue;
+        let mut unchecked = dirs.to_vec();
+        while let Some(dir) = unchecked.pop() {
+            let mtime = path_mtime_ms(&dir).unwrap_or(0);
+            if let Some(known) = self.dirs.get(&dir) {
+                if known.mtime_ms == mtime {
+                    unchecked.extend(known.dirs.iter().cloned());
+                    continue;
+                }
             }
             if now_ms.saturating_sub(mtime) <= HOT_AGE_MS {
-                recent.push(dir.clone());
+                recent.push((mtime, dir));
             } else if queued.insert(dir.clone()) {
-                self.discover.push_back(dir.clone());
+                self.discover.push_back(dir);
             }
         }
-        recent.sort_by_key(|path| std::cmp::Reverse(path_mtime_ms(path).unwrap_or(0)));
-        for dir in recent.into_iter().rev() {
+        recent.sort_by_key(|(mtime, _)| *mtime);
+        if self.catch_up || self.today_recovery_ticks > 0 {
+            // A long backlog: the newest folders hold today's usage.
+            recent.reverse();
+        }
+        // Otherwise the oldest change goes first, so that folders which change
+        // every minute cannot keep one that changed once waiting.
+        for (_, dir) in recent.into_iter().rev() {
             self.discover.retain(|queued| queued != &dir);
             self.discover.push_front(dir);
         }
@@ -5319,6 +5328,108 @@ mod tests {
         assert_eq!(tick_idle(&mut collector), UsageTick::Idle);
         assert_eq!(collector.snapshot().claude.month_input_tokens, 1_000_000);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn component_a_new_log_in_a_known_nested_folder_is_found_next_interval() {
+        let root = std::env::temp_dir().join(format!(
+            "rundog-nested-rediscover-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let stamp = current_stamp();
+        let write = |path: &Path, id: &str| {
+            fs::write(path, claude_usage_line(id, &stamp) + "\n").expect("log");
+        };
+        let session = claude_session(&root);
+        write(&session, "main");
+        let agents = session.with_extension("").join("subagents");
+        let workflow = agents.join("workflows").join("wf_1");
+        fs::create_dir_all(&workflow).expect("folders");
+        write(&agents.join("agent-1.jsonl"), "agent-1");
+        write(&workflow.join("agent-2.jsonl"), "agent-2");
+        // A cold folder is known as well.
+        let cold = session.with_file_name("cold").join("subagents");
+        fs::create_dir_all(&cold).expect("cold folder");
+        write(&cold.join("agent-3.jsonl"), "agent-3");
+        let mut collector = new_claude_collector(&root);
+        assert_eq!(tick_idle(&mut collector), UsageTick::Idle);
+        assert_eq!(collector.snapshot().claude.month_input_tokens, 4_000_000);
+
+        // Only the roots are listed again while nothing changes.
+        let mut now = unix_now_ms();
+        let listed = collector.dirs_enumerated;
+        now += super::REDISCOVER_MS;
+        assert_eq!(
+            collector.tick_at(ptr::null_mut(), now),
+            UsageTick::Idle,
+            "a quiet minute"
+        );
+        assert_eq!(collector.dirs_enumerated - listed, 1);
+
+        // Each new file changes the time of its own folder and of no parent.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(&agents.join("agent-4.jsonl"), "agent-4");
+        write(&workflow.join("agent-5.jsonl"), "agent-5");
+        write(&cold.join("agent-6.jsonl"), "agent-6");
+        let listed = collector.dirs_enumerated;
+        for _ in 0..3 {
+            now += super::REDISCOVER_MS;
+            let _ = collector.tick_at(ptr::null_mut(), now);
+        }
+        assert_eq!(collector.snapshot().claude.month_input_tokens, 7_000_000);
+        // Three changed folders once, and `projects` on each of three ticks.
+        assert_eq!(collector.dirs_enumerated - listed, 6);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn component_a_folder_that_changed_once_is_not_overtaken_by_busy_folders() {
+        let root = std::env::temp_dir().join(format!(
+            "rundog-busy-folders-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let stamp = current_stamp();
+        let session = claude_session(&root);
+        let agents = |name: &str| session.with_file_name(name).join("subagents");
+        let write = |dir: &Path, id: &str| {
+            let line = claude_usage_line(id, &stamp) + "\n";
+            fs::write(dir.join(format!("{id}.jsonl")), line).expect("log");
+        };
+        // More busy folders than one steady tick can list.
+        let busy: Vec<PathBuf> = (0..2 * super::MAX_DIRS_PER_TICK)
+            .map(|index| agents(&format!("busy{index}")))
+            .collect();
+        let quiet = agents("quiet");
+        for dir in busy.iter().chain([&quiet]) {
+            fs::create_dir_all(dir).expect("folder");
+        }
+        let mut collector = new_claude_collector(&root);
+        assert_eq!(tick_idle(&mut collector), UsageTick::Idle);
+
+        let settle = || std::thread::sleep(std::time::Duration::from_millis(5));
+        settle();
+        write(&quiet, "once");
+        let mut now = unix_now_ms();
+        for minute in 0..4 {
+            settle();
+            for dir in &busy {
+                fs::write(dir.join(format!("{minute}.txt")), "").expect("activity");
+            }
+            now += super::REDISCOVER_MS;
+            let _ = collector.tick_at(ptr::null_mut(), now);
+        }
+        assert_eq!(collector.snapshot().claude.month_input_tokens, 1_000_000);
+
+        // The busy folders get their turn as well once they calm down.
+        write(&busy[0], "last");
+        for _ in 0..busy.len() {
+            now += super::REDISCOVER_MS;
+            let _ = collector.tick_at(ptr::null_mut(), now);
+        }
+        assert_eq!(collector.snapshot().claude.month_input_tokens, 2_000_000);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
