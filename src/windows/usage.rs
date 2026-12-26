@@ -2331,7 +2331,7 @@ impl UsageCollector {
     fn finish_catch_up(&mut self, window: DayWindow) {
         self.catch_up = false;
         self.checkpoint_dirty = true;
-        self.pending.extend(self.deferred.drain(..));
+        self.pending.append(&mut self.deferred);
         self.persist_checkpoint_if_needed(window);
     }
 
