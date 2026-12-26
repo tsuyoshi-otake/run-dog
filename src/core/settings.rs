@@ -1,3 +1,5 @@
+use core::str::Lines;
+
 use super::{FpsLimit, ThemePreference, TrayDisplayMode};
 
 /// Persisted user settings. Every field has a safe default so a malformed
@@ -13,13 +15,7 @@ pub struct AppSettings {
 
 impl Default for AppSettings {
     fn default() -> Self {
-        Self {
-            theme: ThemePreference::System,
-            fps_limit: FpsLimit::default(),
-            launch_at_startup: false,
-            display_mode: TrayDisplayMode::default(),
-            auto_update: true,
-        }
+        Self::from_persisted(None, None, None, None, None)
     }
 }
 
@@ -75,112 +71,34 @@ impl SettingsRecord {
     #[must_use]
     pub fn encode(self) -> String {
         format!(
-            "{RECORD_HEADER_V4}\ngeneration={}\noperation_id={}\ntheme={}\nfps={}\nstartup={}\ndisplay={}\nauto_update={}\n",
+            "{RECORD_HEADER_V4}\ngeneration={}\noperation_id={}\n{}",
             self.generation,
             self.last_operation_id,
-            self.settings.theme.persisted_name(),
-            self.settings.fps_limit.persisted_name(),
-            u8::from(self.settings.launch_at_startup),
-            self.settings.display_mode.persisted_name(),
-            u8::from(self.settings.auto_update),
+            encode_settings(self.settings, ""),
         )
     }
 
     #[must_use]
     pub fn decode(payload: &str) -> Option<Self> {
         let mut lines = payload.lines();
-        let header = lines.next()?;
-        match header {
-            RECORD_HEADER_V4 => {
-                let generation = parse_field(lines.next()?, "generation")?.parse().ok()?;
-                let last_operation_id = parse_field(lines.next()?, "operation_id")?.parse().ok()?;
-                let theme = ThemePreference::parse_persisted(parse_field(lines.next()?, "theme")?)?;
-                let fps_limit = FpsLimit::parse_persisted(parse_field(lines.next()?, "fps")?)?;
-                let startup = parse_bool01(parse_field(lines.next()?, "startup")?)?;
-                let display_mode =
-                    TrayDisplayMode::parse_persisted(parse_field(lines.next()?, "display")?)?;
-                let auto_update = parse_bool01(parse_field(lines.next()?, "auto_update")?)?;
-                if lines.next().is_some() {
-                    return None;
-                }
-                Some(Self {
-                    generation,
-                    last_operation_id,
-                    settings: AppSettings {
-                        theme,
-                        fps_limit,
-                        launch_at_startup: startup,
-                        display_mode,
-                        auto_update,
-                    },
-                })
-            }
-            RECORD_HEADER_V3 => {
-                let generation = parse_field(lines.next()?, "generation")?.parse().ok()?;
-                let last_operation_id = parse_field(lines.next()?, "operation_id")?.parse().ok()?;
-                let theme = ThemePreference::parse_persisted(parse_field(lines.next()?, "theme")?)?;
-                let fps_limit = FpsLimit::parse_persisted(parse_field(lines.next()?, "fps")?)?;
-                let startup = parse_bool01(parse_field(lines.next()?, "startup")?)?;
-                let display_mode =
-                    TrayDisplayMode::parse_persisted(parse_field(lines.next()?, "display")?)?;
-                if lines.next().is_some() {
-                    return None;
-                }
-                Some(Self {
-                    generation,
-                    last_operation_id,
-                    settings: AppSettings {
-                        theme,
-                        fps_limit,
-                        launch_at_startup: startup,
-                        display_mode,
-                        auto_update: true,
-                    },
-                })
-            }
-            RECORD_HEADER_V2 => {
-                let generation = parse_field(lines.next()?, "generation")?.parse().ok()?;
-                let last_operation_id = parse_field(lines.next()?, "operation_id")?.parse().ok()?;
-                let theme = ThemePreference::parse_persisted(parse_field(lines.next()?, "theme")?)?;
-                let fps_limit = FpsLimit::parse_persisted(parse_field(lines.next()?, "fps")?)?;
-                let startup = parse_bool01(parse_field(lines.next()?, "startup")?)?;
-                if lines.next().is_some() {
-                    return None;
-                }
-                Some(Self {
-                    generation,
-                    last_operation_id,
-                    settings: AppSettings {
-                        theme,
-                        fps_limit,
-                        launch_at_startup: startup,
-                        display_mode: TrayDisplayMode::Dog,
-                        auto_update: true,
-                    },
-                })
-            }
-            RECORD_HEADER_V1 => {
-                let generation = parse_field(lines.next()?, "generation")?.parse().ok()?;
-                let theme = ThemePreference::parse_persisted(parse_field(lines.next()?, "theme")?)?;
-                let fps_limit = FpsLimit::parse_persisted(parse_field(lines.next()?, "fps")?)?;
-                let startup = parse_bool01(parse_field(lines.next()?, "startup")?)?;
-                if lines.next().is_some() {
-                    return None;
-                }
-                Some(Self {
-                    generation,
-                    last_operation_id: 0,
-                    settings: AppSettings {
-                        theme,
-                        fps_limit,
-                        launch_at_startup: startup,
-                        display_mode: TrayDisplayMode::Dog,
-                        auto_update: true,
-                    },
-                })
-            }
-            _ => None,
-        }
+        let (has_operation_id, has_display, has_auto_update) = match lines.next()? {
+            RECORD_HEADER_V4 => (true, true, true),
+            RECORD_HEADER_V3 => (true, true, false),
+            RECORD_HEADER_V2 => (true, false, false),
+            RECORD_HEADER_V1 => (false, false, false),
+            _ => return None,
+        };
+        // Initializers run top to bottom, so they must follow the line order.
+        let record = Self {
+            generation: parse_field(lines.next()?, "generation")?.parse().ok()?,
+            last_operation_id: if has_operation_id {
+                parse_field(lines.next()?, "operation_id")?.parse().ok()?
+            } else {
+                0
+            },
+            settings: decode_settings(&mut lines, "", has_display, has_auto_update)?,
+        };
+        lines.next().is_none().then_some(record)
     }
 }
 
@@ -204,185 +122,71 @@ impl PendingJournal {
     #[must_use]
     pub fn encode(self) -> String {
         format!(
-            "{PENDING_HEADER_V3}\noperation_id={}\nbase_generation={}\nsync_run={}\ndeadline={}\ndesired_theme={}\ndesired_fps={}\ndesired_startup={}\ndesired_display={}\ndesired_auto_update={}\nprevious_theme={}\nprevious_fps={}\nprevious_startup={}\nprevious_display={}\nprevious_auto_update={}\n",
+            "{PENDING_HEADER_V3}\noperation_id={}\nbase_generation={}\nsync_run={}\ndeadline={}\n{}{}",
             self.operation_id,
             self.base_generation,
             u8::from(self.sync_run_entry),
             self.deadline_millis,
-            self.desired.theme.persisted_name(),
-            self.desired.fps_limit.persisted_name(),
-            u8::from(self.desired.launch_at_startup),
-            self.desired.display_mode.persisted_name(),
-            u8::from(self.desired.auto_update),
-            self.previous.theme.persisted_name(),
-            self.previous.fps_limit.persisted_name(),
-            u8::from(self.previous.launch_at_startup),
-            self.previous.display_mode.persisted_name(),
-            u8::from(self.previous.auto_update),
+            encode_settings(self.desired, "desired_"),
+            encode_settings(self.previous, "previous_"),
         )
     }
 
     #[must_use]
     pub fn decode(payload: &str) -> Option<Self> {
         let mut lines = payload.lines();
-        let header = lines.next()?;
-        let operation_id = parse_field(lines.next()?, "operation_id")?.parse().ok()?;
-        let base_generation = parse_field(lines.next()?, "base_generation")?
-            .parse()
-            .ok()?;
-        let sync_run_entry = parse_bool01(parse_field(lines.next()?, "sync_run")?)?;
-        let deadline_millis = parse_field(lines.next()?, "deadline")?.parse().ok()?;
-        match header {
-            PENDING_HEADER_V3 => {
-                let desired = AppSettings {
-                    theme: ThemePreference::parse_persisted(parse_field(
-                        lines.next()?,
-                        "desired_theme",
-                    )?)?,
-                    fps_limit: FpsLimit::parse_persisted(parse_field(
-                        lines.next()?,
-                        "desired_fps",
-                    )?)?,
-                    launch_at_startup: parse_bool01(parse_field(
-                        lines.next()?,
-                        "desired_startup",
-                    )?)?,
-                    display_mode: TrayDisplayMode::parse_persisted(parse_field(
-                        lines.next()?,
-                        "desired_display",
-                    )?)?,
-                    auto_update: parse_bool01(parse_field(lines.next()?, "desired_auto_update")?)?,
-                };
-                let previous = AppSettings {
-                    theme: ThemePreference::parse_persisted(parse_field(
-                        lines.next()?,
-                        "previous_theme",
-                    )?)?,
-                    fps_limit: FpsLimit::parse_persisted(parse_field(
-                        lines.next()?,
-                        "previous_fps",
-                    )?)?,
-                    launch_at_startup: parse_bool01(parse_field(
-                        lines.next()?,
-                        "previous_startup",
-                    )?)?,
-                    display_mode: TrayDisplayMode::parse_persisted(parse_field(
-                        lines.next()?,
-                        "previous_display",
-                    )?)?,
-                    auto_update: parse_bool01(parse_field(lines.next()?, "previous_auto_update")?)?,
-                };
-                if lines.next().is_some() {
-                    return None;
-                }
-                Some(Self {
-                    operation_id,
-                    base_generation,
-                    desired,
-                    previous,
-                    sync_run_entry,
-                    deadline_millis,
-                })
-            }
-            PENDING_HEADER_V2 => {
-                let desired = AppSettings {
-                    theme: ThemePreference::parse_persisted(parse_field(
-                        lines.next()?,
-                        "desired_theme",
-                    )?)?,
-                    fps_limit: FpsLimit::parse_persisted(parse_field(
-                        lines.next()?,
-                        "desired_fps",
-                    )?)?,
-                    launch_at_startup: parse_bool01(parse_field(
-                        lines.next()?,
-                        "desired_startup",
-                    )?)?,
-                    display_mode: TrayDisplayMode::parse_persisted(parse_field(
-                        lines.next()?,
-                        "desired_display",
-                    )?)?,
-                    auto_update: true,
-                };
-                let previous = AppSettings {
-                    theme: ThemePreference::parse_persisted(parse_field(
-                        lines.next()?,
-                        "previous_theme",
-                    )?)?,
-                    fps_limit: FpsLimit::parse_persisted(parse_field(
-                        lines.next()?,
-                        "previous_fps",
-                    )?)?,
-                    launch_at_startup: parse_bool01(parse_field(
-                        lines.next()?,
-                        "previous_startup",
-                    )?)?,
-                    display_mode: TrayDisplayMode::parse_persisted(parse_field(
-                        lines.next()?,
-                        "previous_display",
-                    )?)?,
-                    auto_update: true,
-                };
-                if lines.next().is_some() {
-                    return None;
-                }
-                Some(Self {
-                    operation_id,
-                    base_generation,
-                    desired,
-                    previous,
-                    sync_run_entry,
-                    deadline_millis,
-                })
-            }
-            PENDING_HEADER_V1 => {
-                let desired = AppSettings {
-                    theme: ThemePreference::parse_persisted(parse_field(
-                        lines.next()?,
-                        "desired_theme",
-                    )?)?,
-                    fps_limit: FpsLimit::parse_persisted(parse_field(
-                        lines.next()?,
-                        "desired_fps",
-                    )?)?,
-                    launch_at_startup: parse_bool01(parse_field(
-                        lines.next()?,
-                        "desired_startup",
-                    )?)?,
-                    display_mode: TrayDisplayMode::Dog,
-                    auto_update: true,
-                };
-                let previous = AppSettings {
-                    theme: ThemePreference::parse_persisted(parse_field(
-                        lines.next()?,
-                        "previous_theme",
-                    )?)?,
-                    fps_limit: FpsLimit::parse_persisted(parse_field(
-                        lines.next()?,
-                        "previous_fps",
-                    )?)?,
-                    launch_at_startup: parse_bool01(parse_field(
-                        lines.next()?,
-                        "previous_startup",
-                    )?)?,
-                    display_mode: TrayDisplayMode::Dog,
-                    auto_update: true,
-                };
-                if lines.next().is_some() {
-                    return None;
-                }
-                Some(Self {
-                    operation_id,
-                    base_generation,
-                    desired,
-                    previous,
-                    sync_run_entry,
-                    deadline_millis,
-                })
-            }
-            _ => None,
-        }
+        let (has_display, has_auto_update) = match lines.next()? {
+            PENDING_HEADER_V3 => (true, true),
+            PENDING_HEADER_V2 => (true, false),
+            PENDING_HEADER_V1 => (false, false),
+            _ => return None,
+        };
+        // Initializers run top to bottom, so they must follow the line order.
+        let journal = Self {
+            operation_id: parse_field(lines.next()?, "operation_id")?.parse().ok()?,
+            base_generation: parse_field(lines.next()?, "base_generation")?
+                .parse()
+                .ok()?,
+            sync_run_entry: parse_bool01(parse_field(lines.next()?, "sync_run")?)?,
+            deadline_millis: parse_field(lines.next()?, "deadline")?.parse().ok()?,
+            desired: decode_settings(&mut lines, "desired_", has_display, has_auto_update)?,
+            previous: decode_settings(&mut lines, "previous_", has_display, has_auto_update)?,
+        };
+        lines.next().is_none().then_some(journal)
     }
+}
+
+fn encode_settings(settings: AppSettings, prefix: &str) -> String {
+    format!(
+        "{prefix}theme={}\n{prefix}fps={}\n{prefix}startup={}\n{prefix}display={}\n{prefix}auto_update={}\n",
+        settings.theme.persisted_name(),
+        settings.fps_limit.persisted_name(),
+        u8::from(settings.launch_at_startup),
+        settings.display_mode.persisted_name(),
+        u8::from(settings.auto_update),
+    )
+}
+
+/// Reads consecutive `{prefix}{name}=value` lines. Fields that the payload's
+/// version predates are not read and take their defaults.
+fn decode_settings(
+    lines: &mut Lines<'_>,
+    prefix: &str,
+    has_display: bool,
+    has_auto_update: bool,
+) -> Option<AppSettings> {
+    let mut field = |name| parse_field(lines.next()?.strip_prefix(prefix)?, name);
+    Some(AppSettings {
+        theme: ThemePreference::parse_persisted(field("theme")?)?,
+        fps_limit: FpsLimit::parse_persisted(field("fps")?)?,
+        launch_at_startup: parse_bool01(field("startup")?)?,
+        display_mode: if has_display {
+            TrayDisplayMode::parse_persisted(field("display")?)?
+        } else {
+            TrayDisplayMode::Dog
+        },
+        auto_update: !has_auto_update || parse_bool01(field("auto_update")?)?,
+    })
 }
 
 fn parse_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
