@@ -7,10 +7,14 @@ Do not treat `PLAN.md` as the current build spec.
 - `Cargo.toml` `rust-version = "1.97"` (MSRV).
 - `Cargo.lock` is committed. Release and Verify use that lockfile.
 - CI (`.github/workflows/verify.yml` and `release.yml`) installs
-  `dtolnay/rust-toolchain@stable` plus rustfmt/clippy. Local rustc on the
-  maintainer machine is currently 1.97.1; GitHub `stable` may be newer.
-  Keep both green. Do **not** add `rust-toolchain.toml` that forces CI
-  onto an older pin and fights `stable`.
+  `dtolnay/rust-toolchain@1.100.1` (published 2026-11-27); Verify adds
+  rustfmt/clippy. The published installer is therefore built by the
+  compiler that Verify tested, and a new Rust release arrives through a
+  commit instead of on the day it appears. To raise it, change both
+  workflows and this line together, to a release that meets the minimum
+  age below. Local rustc on the maintainer machine is currently 1.97.1;
+  keep both green. Do **not** add `rust-toolchain.toml`: it would override
+  the workflows and make local `cargo` calls install that version.
 - Verify and Release both use Inno Setup **6.7.1** (released 2026-02-17)
   through Chocolatey. The lifecycle gate and published package therefore
   use the same compiler version and `scripts/build-installer.ps1`.
@@ -50,6 +54,7 @@ cargo build --locked --release
 ```
 
 Inputs: this repo at a known commit, `Cargo.lock`, Inno Setup 6, MSVC
-Rust ≥ 1.97. Output: `dist\RunDog-Setup-x64.exe` and
+Rust ≥ 1.97 (releases use the CI version above). Output:
+`dist\RunDog-Setup-x64.exe` and
 `dist\RunDog-Setup-x64.exe.sha256`. Bit-identical to CI is not claimed
 (LTO, path, SDK). The sidecar hash is the distribution contract.
