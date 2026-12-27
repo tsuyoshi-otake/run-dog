@@ -138,6 +138,7 @@ const TERMINAL_PATH_RETRY_MS: u64 = 10 * 60 * 1_000;
 const MAX_HEADER_VALUE_BYTES: usize = 8 * 1_024;
 const MAX_CREDENTIAL_FILE_BYTES: usize = 256 * 1_024;
 const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const HTTP_UNAUTHORIZED: u32 = 401;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UsageTick {
@@ -2457,7 +2458,7 @@ impl UsageCollector {
             now_ms,
             CLAUDE_LIMITS_PERIOD_MS,
             "run-dog-claude-limits",
-            move || fetch_claude_limits(&claude_dir),
+            move || fetch_claude_limits(&claude_dir, &mut send_https),
         );
         let codex_home = self.codex_home.clone();
         self.spawn_provider_fetch(
@@ -3468,28 +3469,55 @@ struct OAuthTokenResponse {
     expires_at: Option<u64>,
 }
 
-fn fetch_claude_limits(claude_dir: &Path) -> Result<ProviderUsage, FetchErrorKind> {
+/// One HTTPS call of a Claude limit fetch. Tests answer it without a network.
+struct HttpsCall<'a> {
+    host: &'a str,
+    path: &'a str,
+    headers: &'a str,
+    /// `Some` is a POST, `None` a GET.
+    payload: Option<&'a [u8]>,
+    maximum_bytes: usize,
+}
+
+/// Status and body, or why there was no answer.
+type HttpsAnswer = Result<(u32, Vec<u8>), String>;
+
+fn send_https(call: &HttpsCall<'_>) -> HttpsAnswer {
+    let &HttpsCall {
+        host,
+        path,
+        headers,
+        payload,
+        maximum_bytes,
+    } = call;
+    match payload {
+        None => super::update::https_get(host, path, headers, maximum_bytes),
+        Some(payload) => super::update::https_post(host, path, headers, payload, maximum_bytes),
+    }
+}
+
+/// Renews the login only when its token is expired or the usage request is
+/// unauthorized, as docs/PRIVACY.md promises: a renewal rewrites a file that
+/// Claude Code uses too, and helps against no other failure (#139).
+fn fetch_claude_limits(
+    claude_dir: &Path,
+    send: &mut dyn FnMut(&HttpsCall<'_>) -> HttpsAnswer,
+) -> Result<ProviderUsage, FetchErrorKind> {
     let Some(mut creds) = read_claude_credentials(claude_dir) else {
         return claude_access_without_login(claude_dir, env_has_anthropic_key());
     };
     if claude_token_expired(&creds) {
-        let _ = refresh_claude_credentials(claude_dir, &mut creds);
+        let _ = refresh_claude_credentials(claude_dir, &mut creds, send);
     }
-    match claude_usage_request(&creds.access_token, creds.plan.as_deref()) {
-        Ok(usage) => return Ok(usage),
-        Err(FetchErrorKind::AuthMissing) => {}
-        Err(error) => {
-            if !refresh_claude_credentials(claude_dir, &mut creds) {
-                return Err(error);
-            }
-            return claude_usage_request(&creds.access_token, creds.plan.as_deref());
-        }
+    let (mut status, mut body) = claude_usage_request(&creds.access_token, send)?;
+    if status == HTTP_UNAUTHORIZED && refresh_claude_credentials(claude_dir, &mut creds, send) {
+        (status, body) = claude_usage_request(&creds.access_token, send)?;
     }
-    if refresh_claude_credentials(claude_dir, &mut creds) {
-        claude_usage_request(&creds.access_token, creds.plan.as_deref())
-    } else {
-        Err(FetchErrorKind::AuthMissing)
+    if status != 200 {
+        return Err(FetchErrorKind::HttpStatus);
     }
+    let text = String::from_utf8(body).map_err(|_| FetchErrorKind::Parse)?;
+    parse_claude_usage_response(&text, creds.plan.as_deref()).ok_or(FetchErrorKind::Parse)
 }
 
 /// No claude.ai login: API-key access when Claude Code has a key configured,
@@ -3546,24 +3574,28 @@ fn claude_settings_configure_api_key(raw: Option<&str>) -> bool {
     helper || env_key
 }
 
-fn claude_usage_request(token: &str, plan: Option<&str>) -> Result<ProviderUsage, FetchErrorKind> {
+/// Status and body, whatever the status: the caller decides what a refusal means.
+fn claude_usage_request(
+    token: &str,
+    send: &mut dyn FnMut(&HttpsCall<'_>) -> HttpsAnswer,
+) -> Result<(u32, Vec<u8>), FetchErrorKind> {
     let headers = bearer_headers(token, "anthropic-beta: oauth-2025-04-20\r\n")
         .ok_or(FetchErrorKind::AuthMissing)?;
-    let (status, body) = super::update::https_get(
-        "api.anthropic.com",
-        "/api/oauth/usage",
-        &headers,
-        16 * 1_024,
-    )
-    .map_err(|_| FetchErrorKind::Transport)?;
-    if status != 200 {
-        return Err(FetchErrorKind::HttpStatus);
-    }
-    let text = String::from_utf8(body).map_err(|_| FetchErrorKind::Parse)?;
-    parse_claude_usage_response(&text, plan).ok_or(FetchErrorKind::Parse)
+    send(&HttpsCall {
+        host: "api.anthropic.com",
+        path: "/api/oauth/usage",
+        headers: &headers,
+        payload: None,
+        maximum_bytes: 16 * 1_024,
+    })
+    .map_err(|_| FetchErrorKind::Transport)
 }
 
-fn refresh_claude_credentials(claude_dir: &Path, creds: &mut ClaudeCreds) -> bool {
+fn refresh_claude_credentials(
+    claude_dir: &Path,
+    creds: &mut ClaudeCreds,
+    send: &mut dyn FnMut(&HttpsCall<'_>) -> HttpsAnswer,
+) -> bool {
     let Some(refresh_token) = creds.refresh_token.as_deref() else {
         return false;
     };
@@ -3578,13 +3610,13 @@ fn refresh_claude_credentials(claude_dir: &Path, creds: &mut ClaudeCreds) -> boo
     .to_string();
     let headers = "Content-Type: application/json\r\n";
     for host in ["platform.claude.com", "console.anthropic.com"] {
-        let Ok((status, body)) = super::update::https_post(
+        let Ok((status, body)) = send(&HttpsCall {
             host,
-            "/v1/oauth/token",
+            path: "/v1/oauth/token",
             headers,
-            payload.as_bytes(),
-            8 * 1_024,
-        ) else {
+            payload: Some(payload.as_bytes()),
+            maximum_bytes: 8 * 1_024,
+        }) else {
             continue;
         };
         if status == 404 || status == 405 {
@@ -4190,9 +4222,9 @@ fn path_size_mtime(path: &Path) -> Option<(u64, u64)> {
 mod tests {
     use super::{
         apply_provider_limits, claude_access_without_login, claude_plan_slug,
-        claude_settings_configure_api_key, day_window, fetch_codex_wham_limits, is_current_month,
-        is_safe_header_value, is_subscription_limits, parse_claude_line,
-        parse_claude_usage_response, parse_codex_limits_line, parse_codex_model,
+        claude_settings_configure_api_key, day_window, fetch_claude_limits,
+        fetch_codex_wham_limits, is_current_month, is_safe_header_value, is_subscription_limits,
+        parse_claude_line, parse_claude_usage_response, parse_codex_limits_line, parse_codex_model,
         parse_codex_usage_line, parse_timestamp, parse_wham_usage_response,
         persist_claude_credentials, read_claude_credentials, read_regular_file, unix_now_ms,
         CodexAuthFile, FetchErrorKind, FileCursor, OtakSnapshot, ProviderSnapshot, SourceKind,
@@ -5801,6 +5833,287 @@ mod tests {
                 Some(sample_claude_credentials().as_str())
             );
         }
+    }
+
+    const USAGE_OF_OLD: &str = "GET api.anthropic.com/api/oauth/usage old-access";
+    const USAGE_OF_NEW: &str = "GET api.anthropic.com/api/oauth/usage new-access";
+    const RENEW_OLD: &str = "POST platform.claude.com/v1/oauth/token old-refresh";
+    const RENEW_OLD_FALLBACK: &str = "POST console.anthropic.com/v1/oauth/token old-refresh";
+    const LIMITS: (u32, &str) = (200, r#"{"five_hour":{"utilization":12.5}}"#);
+    const RENEWED: (u32, &str) = (
+        200,
+        r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#,
+    );
+    /// Status 0 stands for a host that cannot be reached.
+    const UNREACHABLE: (u32, &str) = (0, "");
+    const VALID_UNTIL_2100_MS: u64 = 4_102_444_800_000;
+
+    struct ClaudeFetchRun {
+        result: Result<crate::core::ProviderUsage, FetchErrorKind>,
+        /// Method, address and the token that was sent, in order.
+        sent: Vec<String>,
+        login_before: String,
+        login_after: String,
+        files_after: Vec<String>,
+    }
+
+    fn claude_login(access: &str, expires_at: u64) -> String {
+        format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"{access}","refreshToken":"old-refresh","expiresAt":{expires_at},"scopes":["user:profile"],"subscriptionType":"pro"}},"other":1}}"#
+        )
+    }
+
+    /// One whole limit fetch on a login file in a folder of its own. The usage
+    /// address and the token addresses answer from their own lists; a request
+    /// beyond the list finds the host unreachable.
+    fn run_claude_fetch(
+        name: &str,
+        login: &str,
+        usage: &[(u32, &str)],
+        renewal: &[(u32, &str)],
+    ) -> ClaudeFetchRun {
+        let root = api_test_dir(&format!("claude-fetch-{name}"));
+        let path = root.join(".credentials.json");
+        fs::write(&path, login).expect("login file");
+        let mut usage = usage.iter();
+        let mut renewal = renewal.iter();
+        let mut sent = Vec::new();
+        let result = fetch_claude_limits(&root, &mut |call| {
+            let (method, token, answer) = match call.payload {
+                None => {
+                    assert!(call
+                        .headers
+                        .contains("anthropic-beta: oauth-2025-04-20\r\n"));
+                    let token = call
+                        .headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Authorization: Bearer "));
+                    ("GET", token.unwrap_or("?").to_owned(), usage.next())
+                }
+                Some(payload) => {
+                    assert_eq!(call.headers, "Content-Type: application/json\r\n");
+                    let grant: serde_json::Value = serde_json::from_slice(payload).expect("grant");
+                    assert_eq!(grant["grant_type"], "refresh_token");
+                    assert_eq!(grant["client_id"], super::CLAUDE_OAUTH_CLIENT_ID);
+                    let token = grant["refresh_token"].as_str().unwrap_or("?").to_owned();
+                    ("POST", token, renewal.next())
+                }
+            };
+            sent.push(format!("{method} {}{} {token}", call.host, call.path));
+            match answer {
+                Some(&(status, body)) if status != 0 => Ok((status, body.as_bytes().to_vec())),
+                _ => Err("unreachable".to_owned()),
+            }
+        });
+        let login_after = fs::read_to_string(&path).expect("login file stays");
+        let mut files_after: Vec<String> = fs::read_dir(&root)
+            .expect("folder")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        files_after.sort();
+        let _ = fs::remove_dir_all(&root);
+        ClaudeFetchRun {
+            result,
+            sent,
+            login_before: login.to_owned(),
+            login_after,
+            files_after,
+        }
+    }
+
+    impl ClaudeFetchRun {
+        fn error(&self) -> Option<FetchErrorKind> {
+            self.result.as_ref().err().copied()
+        }
+
+        fn assert_login_untouched(&self, case: &str) {
+            assert_eq!(self.login_after, self.login_before, "{case}");
+            assert_eq!(self.files_after, [".credentials.json"], "{case}");
+        }
+    }
+
+    #[test]
+    fn component_valid_claude_login_is_used_as_it_is() {
+        // Claude Code writes milliseconds; an expiry in seconds is understood too.
+        for expires_at in [VALID_UNTIL_2100_MS, VALID_UNTIL_2100_MS / 1_000] {
+            let login = claude_login("old-access", expires_at);
+            let run = run_claude_fetch("valid", &login, &[LIMITS], &[RENEWED]);
+            assert_eq!(run.sent, [USAGE_OF_OLD], "{expires_at}");
+            run.assert_login_untouched(&expires_at.to_string());
+            let usage = run.result.expect("limits");
+            assert_eq!(usage.primary.map(|window| window.used_tenths), Some(125));
+            assert_eq!(usage.plan_label().as_deref(), Some("Pro"));
+        }
+    }
+
+    #[test]
+    fn component_claude_login_is_not_renewed_after_other_failures() {
+        // docs/PRIVACY.md: only an expired token or an unauthorized request
+        // renews the login and rewrites the file (#139).
+        let login = claude_login("old-access", VALID_UNTIL_2100_MS);
+        for (case, answer, expected) in [
+            ("forbidden", (403, "{}"), FetchErrorKind::HttpStatus),
+            ("rate limit", (429, "{}"), FetchErrorKind::HttpStatus),
+            ("server error", (500, "{}"), FetchErrorKind::HttpStatus),
+            ("unavailable", (503, ""), FetchErrorKind::HttpStatus),
+            ("no limits", (200, "{}"), FetchErrorKind::Parse),
+            ("not JSON", (200, "<html>"), FetchErrorKind::Parse),
+            ("unreachable", UNREACHABLE, FetchErrorKind::Transport),
+        ] {
+            let run = run_claude_fetch("other", &login, &[answer, LIMITS], &[RENEWED]);
+            assert_eq!(run.sent, [USAGE_OF_OLD], "{case}");
+            assert_eq!(run.error(), Some(expected), "{case}");
+            run.assert_login_untouched(case);
+        }
+
+        // A token that cannot go into a header is never sent, nor renewed.
+        let login = claude_login("old access", VALID_UNTIL_2100_MS);
+        let run = run_claude_fetch("unsafe", &login, &[LIMITS], &[RENEWED]);
+        assert!(run.sent.is_empty(), "{:?}", run.sent);
+        assert_eq!(run.error(), Some(FetchErrorKind::AuthMissing));
+        run.assert_login_untouched("unsafe token");
+    }
+
+    #[test]
+    fn component_unauthorized_claude_request_renews_the_login_once() {
+        let login = claude_login("old-access", VALID_UNTIL_2100_MS);
+        let before_ms = unix_now_ms();
+        let run = run_claude_fetch("401", &login, &[(401, "{}"), LIMITS], &[RENEWED]);
+        let after_ms = unix_now_ms();
+        assert_eq!(run.sent, [USAGE_OF_OLD, RENEW_OLD, USAGE_OF_NEW]);
+        assert_eq!(
+            run.result.map(|usage| usage.primary.is_some()),
+            Ok(true),
+            "the repeated request is the result"
+        );
+
+        // Only the three renewed values change, and no copy of the login stays.
+        assert_eq!(run.files_after, [".credentials.json"]);
+        let mut stored: serde_json::Value =
+            serde_json::from_str(&run.login_after).expect("login file");
+        let expires_at = stored["claudeAiOauth"]["expiresAt"].as_u64().expect("time");
+        assert!((before_ms + 3_600_000..=after_ms + 3_600_000).contains(&expires_at));
+        assert_eq!(stored["claudeAiOauth"]["accessToken"], "new-access");
+        assert_eq!(stored["claudeAiOauth"]["refreshToken"], "new-refresh");
+        stored["claudeAiOauth"]["accessToken"] = "old-access".into();
+        stored["claudeAiOauth"]["refreshToken"] = "old-refresh".into();
+        stored["claudeAiOauth"]["expiresAt"] = VALID_UNTIL_2100_MS.into();
+        let original: serde_json::Value = serde_json::from_str(&login).expect("login");
+        assert_eq!(stored, original);
+
+        // The repeated request is the last one, whatever it answers.
+        for (answer, expected) in [
+            ((401, "{}"), FetchErrorKind::HttpStatus),
+            ((429, "{}"), FetchErrorKind::HttpStatus),
+            ((200, "{}"), FetchErrorKind::Parse),
+            (UNREACHABLE, FetchErrorKind::Transport),
+        ] {
+            let usage = [(401, "{}"), answer, LIMITS];
+            let run = run_claude_fetch("401-twice", &login, &usage, &[RENEWED, RENEWED]);
+            assert_eq!(run.sent, [USAGE_OF_OLD, RENEW_OLD, USAGE_OF_NEW]);
+            assert_eq!(run.error(), Some(expected), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn component_expired_claude_login_is_renewed_before_the_usage_request() {
+        for expires_at in [1_700_000_000_000, 1_700_000_000] {
+            let login = claude_login("old-access", expires_at);
+            let run = run_claude_fetch("expired", &login, &[LIMITS], &[RENEWED]);
+            assert_eq!(run.sent, [RENEW_OLD, USAGE_OF_NEW], "{expires_at}");
+            assert!(run.result.is_ok());
+            assert!(run.login_after.contains("new-refresh"));
+        }
+
+        // Both conditions in one fetch: each renews once, and then it ends.
+        let login = claude_login("old-access", 1);
+        let usage = [(401, "{}"), (401, "{}"), LIMITS];
+        let run = run_claude_fetch("expired-401", &login, &usage, &[RENEWED; 3]);
+        let renew_new = RENEW_OLD.replace("old-refresh", "new-refresh");
+        assert_eq!(
+            run.sent,
+            [RENEW_OLD, USAGE_OF_NEW, &renew_new, USAGE_OF_NEW]
+        );
+        assert_eq!(run.error(), Some(FetchErrorKind::HttpStatus));
+
+        // The answer may name the time instead of a duration; milliseconds are stored.
+        let login = claude_login("old-access", 1);
+        let named = r#"{"access_token":"new-access","expires_at":4102444800}"#;
+        let run = run_claude_fetch("expires-at", &login, &[LIMITS], &[(200, named)]);
+        let stored: serde_json::Value = serde_json::from_str(&run.login_after).expect("login file");
+        assert_eq!(stored["claudeAiOauth"]["expiresAt"], VALID_UNTIL_2100_MS);
+        assert_eq!(stored["claudeAiOauth"]["refreshToken"], "old-refresh");
+    }
+
+    #[test]
+    fn component_refused_claude_renewal_keeps_the_login_file() {
+        let valid = claude_login("old-access", VALID_UNTIL_2100_MS);
+        for (case, answer) in [
+            ("refused", (400, r#"{"error":"invalid_grant"}"#)),
+            ("error with tokens", (500, RENEWED.1)),
+            ("not JSON", (200, "<html>")),
+            ("no token", (200, r#"{"refresh_token":"new-refresh"}"#)),
+            ("empty token", (200, r#"{"access_token":""}"#)),
+            ("unsafe token", (200, r#"{"access_token":"new access"}"#)),
+            (
+                "unsafe refresh token",
+                (200, r#"{"access_token":"a","refresh_token":"b c"}"#),
+            ),
+        ] {
+            let usage = [(401, "{}"), LIMITS];
+            let run = run_claude_fetch("refused", &valid, &usage, &[answer, RENEWED]);
+            assert_eq!(run.sent, [USAGE_OF_OLD, RENEW_OLD], "{case}");
+            assert_eq!(run.error(), Some(FetchErrorKind::HttpStatus), "{case}");
+            run.assert_login_untouched(case);
+        }
+
+        // An expired token is still tried: the clock of this PC may be wrong.
+        let expired = claude_login("old-access", 1);
+        let run = run_claude_fetch("clock", &expired, &[LIMITS], &[(400, "{}")]);
+        assert_eq!(run.sent, [RENEW_OLD, USAGE_OF_OLD]);
+        assert!(run.result.is_ok());
+        run.assert_login_untouched("expired, renewal refused");
+
+        // A refresh token with a space is no token and is never sent.
+        let unsafe_login = valid.replace("old-refresh", "old refresh");
+        let usage = [(401, "{}"), LIMITS];
+        let run = run_claude_fetch("unsafe-refresh", &unsafe_login, &usage, &[RENEWED]);
+        assert_eq!(run.sent, [USAGE_OF_OLD]);
+        assert_eq!(run.error(), Some(FetchErrorKind::HttpStatus));
+
+        // Without a refresh token there is nothing to renew with.
+        let run = run_claude_fetch(
+            "no-refresh",
+            &sample_claude_credentials(),
+            &[(401, "{}"), LIMITS],
+            &[RENEWED],
+        );
+        assert_eq!(
+            run.sent,
+            ["GET api.anthropic.com/api/oauth/usage sk-ant-test"]
+        );
+        assert_eq!(run.error(), Some(FetchErrorKind::HttpStatus));
+        run.assert_login_untouched("no refresh token");
+    }
+
+    #[test]
+    fn component_claude_renewal_uses_the_second_address_only_when_the_first_is_gone() {
+        let login = claude_login("old-access", 1);
+        for first in [(404, ""), (405, ""), UNREACHABLE] {
+            let run = run_claude_fetch("fallback", &login, &[LIMITS], &[first, RENEWED]);
+            assert_eq!(
+                run.sent,
+                [RENEW_OLD, RENEW_OLD_FALLBACK, USAGE_OF_NEW],
+                "{first:?}"
+            );
+            assert!(run.login_after.contains("new-access"), "{first:?}");
+        }
+
+        let nowhere = [UNREACHABLE, UNREACHABLE];
+        let run = run_claude_fetch("nowhere", &login, &[LIMITS], &nowhere);
+        assert_eq!(run.sent, [RENEW_OLD, RENEW_OLD_FALLBACK, USAGE_OF_OLD]);
+        run.assert_login_untouched("no token address");
     }
 
     #[test]
